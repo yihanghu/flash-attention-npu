@@ -4,6 +4,7 @@
 
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
 from unittest.mock import Mock
@@ -30,6 +31,23 @@ def test_callable_fingerprint_captures_constants():
     assert persistent.key_digest((factory(object()),)) is None
     assert persistent.key_digest((factory([2]),)) is None
     assert persistent.key_digest((factory({"scale": 2}),)) is None
+
+
+def test_shared_scale_package_is_fingerprinted():
+    import flash_attn_npu_common
+    from flash_attn_npu_common import scales as common_scales
+
+    # The shared package owns the scale contracts, so its modules and types are
+    # named in compile-time keys instead of degrading them to memory-only.
+    assert persistent.key_digest((flash_attn_npu_common,)) is not None
+    assert persistent.key_digest((common_scales,)) is not None
+    assert persistent.key_digest((common_scales.BlockScales,)) is not None
+    assert persistent.key_digest((common_scales.TensorwiseScales,)) is not None
+    # Its sources are hashed, otherwise a shared-package edit would reuse a
+    # stale kernel binary.
+    assert Path(flash_attn_npu_common.__file__).parent in persistent._source_roots()
+    # Roots outside the allow-list stay unfingerprintable.
+    assert persistent.key_digest((os,)) is None
 
 
 def test_named_cache_configuration(monkeypatch):

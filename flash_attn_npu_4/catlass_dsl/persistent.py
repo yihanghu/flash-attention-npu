@@ -30,6 +30,36 @@ _LAUNCH_FIELDS = (
     "ub_dynamic_base",
 )
 
+# Compile-time captures may name a module or a type only when its package root
+# is already covered by source_fingerprint(): either by hashed sources or, for
+# third-party/stdlib roots, by the recorded version and interpreter identity.
+# flash_attn_npu_common owns the shared scale contracts, so its sources are
+# hashed there as well.
+_FINGERPRINTED_MODULE_ROOTS = (
+    "catlass",
+    "torch",
+    "math",
+    "builtins",
+    "flash_attn_npu_4",
+    "flash_attn_npu_common",
+)
+_FINGERPRINTED_TYPE_ROOTS = (
+    "builtins",
+    "catlass",
+    "flash_attn_npu_4",
+    "flash_attn_npu_common",
+)
+
+
+def _source_roots(catlass=None):
+    """Python package roots whose sources belong to the cache fingerprint."""
+    import flash_attn_npu_common
+
+    roots = [Path(__file__).parent, Path(flash_attn_npu_common.__file__).parent]
+    if catlass is not None:
+        roots.append(Path(catlass.__file__).parent)
+    return tuple(roots)
+
 
 def file_digest(path):
     with Path(path).open("rb") as source:
@@ -59,7 +89,7 @@ def _constant(value, active):
         # Arbitrary modules can expose mutable state or import dependencies
         # not visible in the callback; a hash of that module alone is unsafe.
         name = value.__name__
-        if name.split(".")[0] in ("catlass", "torch", "math", "builtins", "flash_attn_npu_4"):
+        if name.split(".")[0] in _FINGERPRINTED_MODULE_ROOTS:
             return ["module", name]
         raise TypeError("module dependencies cannot be fingerprinted reliably")
     import torch
@@ -91,11 +121,7 @@ def _constant(value, active):
             hashlib.sha256(value.source.encode()).hexdigest(),
             tuple(str(arg) for arg in value.arg_types),
         ]
-    if isinstance(value, type) and value.__module__.split(".")[0] in (
-        "builtins",
-        "catlass",
-        "flash_attn_npu_4",
-    ):
+    if isinstance(value, type) and value.__module__.split(".")[0] in _FINGERPRINTED_TYPE_ROOTS:
         return ["type", value.__module__, value.__qualname__]
     if callable(value):
         return _callable(value, active)
@@ -171,7 +197,7 @@ def source_fingerprint():
     versions = {name: importlib.metadata.version(name) for name in ("torch", "torch_npu")}
     versions["catlass"] = catlass_version()[1]
     sources = []
-    for root in (Path(__file__).parent, Path(catlass.__file__).parent):
+    for root in _source_roots(catlass):
         for path in sorted(root.rglob("*.py")):
             sources.append((root.name, path.relative_to(root).as_posix(), file_digest(path)))
     ccec, include_roots = execution._ascendc_compiler_inputs()
