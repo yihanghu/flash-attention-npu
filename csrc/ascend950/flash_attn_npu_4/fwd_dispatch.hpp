@@ -9,6 +9,13 @@
 #include "acl/acl.h"
 #include "kernel_common.hpp" // Format / CacheMode / PageShape / MaskCategory / CacheLayout
 
+// quantMode values shared by the host entry and the ASC dispatch TUs. The host
+// derives 0 (BF16/FP16) and 1 (tensorwise FP8) from the input dtype; 2 is
+// reserved for native MXFP8 and is rejected until an MX kernel instance exists.
+constexpr uint32_t kQuantModeNone = 0;
+constexpr uint32_t kQuantModeTensorwiseFp8 = 1;
+constexpr uint32_t kQuantModeMxFp8 = 2;
+
 struct FwdLaunchArgs {
     bool is_bf16;
     Format layout; // TND, BSND or BNSD
@@ -41,6 +48,15 @@ struct FwdLaunchArgs {
     FAInferRuntimeData fp8_runtime{};
     FwdStorageParams storage{};
     bool kv_bnbd = false;
+    // M1 spike (T1): native MXFP8 block scales. E8M0 bytes in the native
+    // head-major GM layout of csrc/ascend950/common/mxfp8/mx_layout.hpp,
+    // appended after kv_bnbd so the existing launch ABI is untouched. No kernel
+    // consumes them yet: launch_fwd_dispatch() rejects
+    // quant_mode == kQuantModeMxFp8 instead of falling back to a BF16/FP8
+    // kernel, and the host entry rejects MX-shaped scale tensors.
+    uint8_t* q_mx_scale_device = nullptr;
+    uint8_t* k_mx_scale_device = nullptr;
+    uint8_t* v_mx_scale_device = nullptr;
 };
 
 // Cross-frontend ABI guard: the host TU builds FwdLaunchArgs and ASC TUs
@@ -51,6 +67,11 @@ struct FwdLaunchArgs {
 static_assert(std::is_trivially_copyable<FwdLaunchArgs>::value, "cross-frontend launch ABI");
 static_assert(std::is_standard_layout<FwdLaunchArgs>::value, "cross-frontend launch ABI");
 static_assert(offsetof(FwdLaunchArgs, stream) == 24, "cross-frontend launch ABI");
+// The MX scale pointers are the tail of the launch ABI: a member inserted in
+// front of them, or a frontend that pads the tail differently, must not slip
+// through on one side only.
+static_assert(offsetof(FwdLaunchArgs, q_mx_scale_device) + 3 * sizeof(uint8_t*) == sizeof(FwdLaunchArgs),
+              "cross-frontend launch ABI");
 
 // Per-(dtype, layout) implementation, defined in fwd_dispatch_impl.hpp and
 // explicitly instantiated per (dtype, Format) in

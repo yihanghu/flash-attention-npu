@@ -58,8 +58,44 @@ def fwd_kernel(dtype_key: str, layout: tuple) -> Kernel:
     )
 
 
+def mxfp8_placeholder() -> Kernel:
+    """Native MXFP8 dispatch placeholder (M1 spike).
+
+    T1 wires the shared include root (csrc/ascend950/common) and the
+    quantMode == 2 launch contract, but no MX kernel instance exists yet, so
+    this TU instantiates nothing. It still has to compile: it is the build-time
+    proof that the shared MX layout contract parses under the device toolchain,
+    and that the MX fields of FwdLaunchArgs agree across both frontends.
+    """
+    content = (
+        PRELUDE + "// v4 (950) native MXFP8 dispatch placeholder (M1 spike).\n"
+        "//\n"
+        "// The shared include root and the quantMode == 2 launch contract are wired,\n"
+        "// but no MX kernel instance exists yet. launch_fwd_dispatch() rejects\n"
+        "// quantMode == 2, so an MX request fails loudly instead of silently running\n"
+        "// a BF16/FP8 kernel.\n\n"
+        + '#include "fwd_dispatch.hpp"\n'
+        + '#include "mxfp8/mx_layout.hpp"\n\n'
+        + "namespace {\n"
+        + "// Pin the shared contract in this TU: a change to the L1 scale block\n"
+        + "// geometry or to the native GM row size breaks the build here.\n"
+        + 'static_assert(FaMx::L1ScaleTileBytesA(128, 4) == 512, "Q/K scale tile, D=128");\n'
+        + 'static_assert(FaMx::L1ScaleTileBytesB(4, 128) == 512, "V scale tile, KV=128 D=128");\n'
+        + 'static_assert(FaMx::ScaleRowBytes(80) == 4, "D=80 pads to four scale groups");\n'
+        + "} // namespace\n"
+    )
+    return Kernel(
+        dtype="mxfp8",
+        layout="placeholder",
+        filename="fwd_dispatch_mxfp8_placeholder.cpp",
+        content=content,
+    )
+
+
 def get_all_kernels() -> List[Kernel]:
-    return [fwd_kernel(dtype, layout) for dtype in DTYPE_MAP for layout in LAYOUTS]
+    return [fwd_kernel(dtype, layout) for dtype in DTYPE_MAP for layout in LAYOUTS] + [
+        mxfp8_placeholder()
+    ]
 
 
 def main(output_dir: Optional[str]) -> None:

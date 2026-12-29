@@ -353,6 +353,10 @@ class BishengBuildExt(build_ext):
         is_ascend950 = ext_src_dir.parent.name == "ascend950"
         npu_arch = "dav-3510" if is_ascend950 else "dav-2201"
         extension_includes = [f"-I{ext_src_dir}"] if is_ascend950 else []
+        # Shared Ascend950 kernel headers live in csrc/ascend950/common and are
+        # included as "mxfp8/<header>.hpp" by the device and host TUs of both 950
+        # extensions (v3 and v4), so one include root serves every 950 TU.
+        shared_includes = [f"-I{ext_src_dir.parent / 'common'}"] if is_ascend950 else []
 
         asc_include_paths = [
             os.path.join(ascend_home, "compiler/tikcpp/include"),
@@ -438,6 +442,7 @@ class BishengBuildExt(build_ext):
         host_include_flags = [
             *include_flags,
             *extension_includes,
+            *shared_includes,
             f"-I{os.path.join(ascend_home, get_cann_arch_dir())}/asc/include",
         ]
 
@@ -515,6 +520,7 @@ class BishengBuildExt(build_ext):
                 compiler,
                 [
                     *device_compile_common,
+                    *shared_includes,
                     f"-I{self._generated_dir(ext_src_dir)}",
                     f"-I{ext_src_dir}",
                 ],
@@ -526,7 +532,7 @@ class BishengBuildExt(build_ext):
         if is_ascend950:
             self._toolchains[ext_name]["shared_backward"] = (
                 compiler,
-                [*device_compile_common, f"-I{ascend950_v3_dir}"],
+                [*device_compile_common, *shared_includes, f"-I{ascend950_v3_dir}"],
                 link_arch_flags,
                 link_flags,
             )

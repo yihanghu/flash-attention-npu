@@ -84,6 +84,22 @@ std::vector<at::Tensor> mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::o
     TORCH_CHECK(is_bf16 || is_fp16 || quantMode == 1, "FlashAttention only supports FP16, BF16 and FP8_E4M3FN inputs");
     TORCH_CHECK(quantMode == 1 || (!q_descale_ && !k_descale_ && !v_descale_),
                 "descales are only supported for FP8_E4M3FN inputs");
+    // M1 spike (T1): native MXFP8 (quantMode == 2) has no kernel instance yet.
+    // The launch contract is wired (FwdLaunchArgs::q/k/v_mx_scale_device plus
+    // kQuantModeMxFp8), so an E8M0 block-scale tensor reaching this entry must
+    // fail with an explicit message instead of being misread as a tensorwise
+    // FP32 descale or silently ignored. M2 replaces this with the real MX
+    // plumbing; BlockScales keeps routing to the DSL path until then.
+    auto reject_native_mx_scale = [&](const std::optional<at::Tensor>& scale, const char* name) {
+        TORCH_CHECK(!scale.has_value() ||
+                        (scale->scalar_type() != at::kByte && scale->scalar_type() != at::ScalarType::Float8_e8m0fnu),
+                    name,
+                    " holds E8M0 bytes: native MXFP8 (quantMode=2) is not implemented yet "
+                    "(the M1 spike wires the launch contract only); BlockScales still routes to the DSL path");
+    };
+    reject_native_mx_scale(q_descale_, "q_descale");
+    reject_native_mx_scale(k_descale_, "k_descale");
+    reject_native_mx_scale(v_descale_, "v_descale");
     TORCH_CHECK(q.device().type() == at::kPrivateUse1, "query must be on NPU");
     TORCH_CHECK(k.device() == q.device() && v.device() == q.device(),
                 "query, key and value must be on the same NPU device");
