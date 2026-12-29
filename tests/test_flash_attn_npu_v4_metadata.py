@@ -1808,12 +1808,12 @@ def test_950_flashdecode_with_empty_batches_matches_active_sequence():
         (16, 4096, 8, 2, 128, True),
         (1, 8192, 8, 1, 128, True),
         # Several Q rows per base task. The auto planner gates these harder
-        # (fwd_tiling_policy.h: FdMultiRowSplitCount) and leaves this one
-        # unsplit: 8 base tasks of 16 KV tiles already run in one wave, and on
-        # the host path splitting them measures the same latency as the
-        # round-robin baseline (75-80us, launch bound), so the combine pass
-        # cannot pay for itself. An explicit num_splits still forces the split.
-        (8, 2048, 16, 4, 64, False),
+        # (fwd_tiling_policy.h: FdMultiRowSplitCount): 8 base tasks
+        # (2 batches x 4 KV heads) of 16 KV tiles with 32 Q rows per base task.
+        # The heavy-row branch returns 2 (FD enabled) only when baseNum * 4 <=
+        # AIC core count, so this shape's auto_fd depends on the device: True
+        # on a 32-AIC Ascend 950, False on machines with fewer AICs (e.g. 24).
+        (8, 2048, 16, 4, 64, None),
         (16, 2048, 8, 2, 512, True),
     ],
 )
@@ -1827,6 +1827,9 @@ def test_950_flashdecode_metadata_is_storage_agnostic(
     plan the shared Host/AICPU auto scheduler picks for num_splits == 0; the
     metadata must reproduce it, otherwise forward and metadata disagree.
     """
+    if auto_fd is None:
+        core_num = torch_npu.npu.get_device_properties(torch_npu.npu.current_device()).cube_core_num
+        auto_fd = (2 * kv_heads) * 4 <= core_num
     metadata = get_scheduler_metadata(
         max_seqlen_q=q_len,
         max_seqlen_k=kv_len,
