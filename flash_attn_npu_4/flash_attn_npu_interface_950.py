@@ -1,9 +1,14 @@
 # Copyright (c) 2023, Tri Dao.
 # Modified by Minghua Shen, 2026.
 
-from typing import Any, Callable, NamedTuple, Optional, Tuple
+from typing import Any, Callable, Optional, Tuple
 
 import torch
+
+from flash_attn_npu_common.scales import (
+    BlockScales as BlockScales,
+    TensorwiseScales as TensorwiseScales,
+)
 
 from .catlass_dsl import utils as _catlass_utils
 
@@ -1014,31 +1019,8 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
         )
 
 
-class TensorwiseScales(NamedTuple):
-    """Native AscendC FP32 descales of shape (batch, KV heads) for E4M3FN Q/K/V.
-
-    A missing member means scale 1. Forward inference only, head_dim=128; rejects
-    Flex score/mask callbacks, sparse metadata or auxiliary inputs.
-    """
-
-    q: Optional[torch.Tensor] = None
-    k: Optional[torch.Tensor] = None
-    v: Optional[torch.Tensor] = None
-
-
-class BlockScales(NamedTuple):
-    """MXFP8 E8M0 group32 scales in Ascend BSND/TND packing.
-
-    q/k: E4M3FN Q/K, scaled in 32-channel blocks.
-    v: E4M3FN V, scaled in 32-key blocks; required on Ascend 950.
-    All scales use uint8 or float8_e8m0fnu; CUDA interleave_sf is unsupported.
-    Forward inference only, head_dim=128; output BF16, optional LSE FP32.
-    See catlass_dsl/README.md for scale shapes and encoding.
-    """
-
-    q: torch.Tensor
-    k: torch.Tensor
-    v: torch.Tensor | None = None
+# BlockScales and TensorwiseScales are defined once in flash_attn_npu_common and
+# re-exported above, so FA3 and FA4 share the exact same types.
 
 
 def _require_tensorwise_scales(q, k, v, scales, cu_seqlens_q=None):

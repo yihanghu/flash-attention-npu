@@ -345,6 +345,52 @@ def test_910_package_does_not_export_quantized_attention(monkeypatch):
         assert name not in package.__all__
 
 
+def test_shared_scale_types_are_identical_across_fa3_and_fa4():
+    """FA3/FA4 950 re-export the one definition from flash_attn_npu_common."""
+    import flash_attn_npu_3 as fa3
+    from flash_attn_npu_3 import flash_attn_npu_interface_950 as legacy3
+    from flash_attn_npu_common import scales as common_scales
+
+    assert common_scales.BlockScales is fa4.BlockScales
+    assert common_scales.TensorwiseScales is fa4.TensorwiseScales
+    assert legacy.BlockScales is fa4.BlockScales
+    assert legacy.TensorwiseScales is fa4.TensorwiseScales
+    assert catlass_dsl.BlockScales is fa4.BlockScales
+    assert catlass_dsl.TensorwiseScales is fa4.TensorwiseScales
+    assert fa3.BlockScales is fa4.BlockScales
+    assert fa3.TensorwiseScales is fa4.TensorwiseScales
+    assert legacy3.BlockScales is fa4.BlockScales
+    assert legacy3.TensorwiseScales is fa4.TensorwiseScales
+
+    scale = torch.empty(0, dtype=torch.uint8)
+    assert isinstance(fa4.BlockScales(q=scale, k=scale, v=scale), fa3.BlockScales)
+    assert isinstance(fa4.TensorwiseScales(), fa3.TensorwiseScales)
+
+
+def test_fa3_910_package_does_not_export_quantized_attention(monkeypatch):
+    import flash_attn_npu_3 as fa3
+
+    names = (
+        "flash_attn_func",
+        "flash_attn_varlen_func",
+        "flash_attn_combine",
+        "flash_attn_with_kvcache",
+        "get_scheduler_metadata",
+    )
+    backend = SimpleNamespace(**{name: getattr(fa3, name) for name in names})
+    monkeypatch.setitem(sys.modules, "flash_attn_npu_3.flash_attn_npu_interface", backend)
+    monkeypatch.setattr(torch_npu.npu, "get_device_name", lambda: "Ascend910B")
+
+    spec = importlib.util.spec_from_file_location(fa3.__name__, fa3.__file__)
+    package = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(package)
+
+    assert package.flash_attn_func is backend.flash_attn_func
+    assert package.flash_attn_with_kvcache is backend.flash_attn_with_kvcache
+    for name in ("TensorwiseScales", "BlockScales"):
+        assert not hasattr(package, name)
+
+
 def test_aux_container_validation():
     with pytest.raises(TypeError, match="aux_tensors"):
         flash_attn_func(None, None, None, aux_tensors=torch.ones(3))

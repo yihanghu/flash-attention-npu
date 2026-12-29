@@ -9,6 +9,15 @@ from typing import Optional, Tuple, Union
 import torch
 from torch.utils import _python_dispatch
 
+# Shared scale types: FA3 and FA4 must expose the exact same objects, so they are
+# defined once in flash_attn_npu_common and only re-exported here. The MXFP8
+# ``scales`` argument itself is wired in a later milestone; the existing
+# tensorwise descale path is unchanged.
+from flash_attn_npu_common.scales import (
+    BlockScales as BlockScales,
+    TensorwiseScales as TensorwiseScales,
+)
+
 # isort: off
 import flash_attn_npu_3_950
 from ._custom_mask_validation import validate_cache, validate_forward

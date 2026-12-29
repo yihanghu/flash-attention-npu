@@ -1,0 +1,420 @@
+# Copyright (c) 2026, Minghua Shen.
+
+"""Shared FP8/MXFP8 scale containers and (not yet wired) scale contracts.
+
+This module is the single source of truth for ``BlockScales`` and
+``TensorwiseScales``.  FA3 and FA4 re-export these exact objects from their
+Ascend 950 interfaces, so ``flash_attn_npu_3.BlockScales is
+flash_attn_npu_4.BlockScales`` holds and a value built for one package can be
+passed to the other.
+
+Hard dependency rule: this module may import ``torch`` and the standard
+library only.  It must never import ``torch_npu``, any ``flash_attn_npu_*``
+package or any ``*_950`` native extension, so it stays importable on a
+CPU-only host for contract tests.
+
+The validation, canonicalization, layout and padding helpers below define the
+contract that M2/M3 will wire into the native MXFP8 entry points.  **They are
+deliberately not called from any existing FA3/FA4 code path yet**: MXFP8 still
+runs through the existing FA4 DSL route, and tensorwise FP8 still runs through
+the existing descale route.  Keep them side-effect free until they are wired.
+"""
+
+from typing import NamedTuple, Optional
+
+import torch
+
+__all__ = [
+    "BlockScales",
+    "TensorwiseScales",
+    "FP8_E4M3_DTYPE",
+    "MX_SCALE_DTYPES",
+    "MX_GROUP_SIZE",
+    "MX_PAIR",
+    "MX_BLOCK_SIZE",
+    "E8M0_ONE",
+    "LAYOUTS",
+    "is_mx_scale_dtype",
+    "scale_groups",
+    "scale_pairs",
+    "require_fp8_qkv",
+    "require_inference_only",
+    "require_mx_scale_tensors",
+    "require_supported_head_dims",
+    "expected_block_scale_shapes",
+    "validate_block_scales",
+    "canonicalize_scale",
+    "to_native_scale",
+    "to_native_block_scales",
+    "pad_qk_scale_pairs",
+    "pad_v_scale_groups",
+    "pad_v_scale_columns",
+]
+
+
+class TensorwiseScales(NamedTuple):
+    """Native AscendC FP32 descales of shape (batch, KV heads) for E4M3FN Q/K/V.
+
+    A missing member means scale 1. Forward inference only, head_dim=128; rejects
+    Flex score/mask callbacks, sparse metadata or auxiliary inputs.
+    """
+
+    q: Optional[torch.Tensor] = None
+    k: Optional[torch.Tensor] = None
+    v: Optional[torch.Tensor] = None
+
+
+class BlockScales(NamedTuple):
+    """MXFP8 E8M0 group32 scales in Ascend BSND/TND packing.
+
+    q/k: E4M3FN Q/K, scaled in 32-channel blocks.
+    v: E4M3FN V, scaled in 32-key blocks; required on Ascend 950.
+    All scales use uint8 or float8_e8m0fnu; CUDA interleave_sf is unsupported.
+    Forward inference only, head_dim=128; output BF16, optional LSE FP32.
+    See catlass_dsl/README.md for scale shapes and encoding.
+    """
+
+    q: torch.Tensor
+    k: torch.Tensor
+    v: torch.Tensor | None = None
+
+
+# --- MXFP8 encoding constants -------------------------------------------------
+
+#: Q/K/V operands of an MXFP8 call must use this dtype.
+FP8_E4M3_DTYPE = torch.float8_e4m3fn
+
+#: Accepted E8M0 scale dtypes. ``float8_e8m0fnu`` is looked up defensively so
+#: that this module keeps importing on torch builds that do not expose it.
+MX_SCALE_DTYPES = tuple(
+    dtype for dtype in (torch.uint8, getattr(torch, "float8_e8m0fnu", None)) if dtype is not None
+)
+
+#: Elements covered by one E8M0 exponent.
+MX_GROUP_SIZE = 32
+
+#: E8M0 bytes packed per 64-element block (the trailing ``2`` of every public
+#: scale shape).
+MX_PAIR = 2
+
+#: Head-dim (Q/K) and key (V) block size implied by ``MX_GROUP_SIZE * MX_PAIR``.
+MX_BLOCK_SIZE = MX_GROUP_SIZE * MX_PAIR
+
+#: E8M0 byte that encodes ``2 ** 0``. Padding groups and columns use it so that
+#: zero-padded data dequantizes to zero.
+E8M0_ONE = 127
+
+#: Public operand layouts understood by the helpers below. ``TND`` is the
+#: cu-seqlens packed layout; paged KV uses the dense layouts with a logical
+#: capacity sequence length (see ``flash_attn_npu_common.mxfp8_utils``).
+LAYOUTS = ("BSND", "BNSD", "TND")
+
+
+def is_mx_scale_dtype(dtype):
+    """Return True if ``dtype`` may hold E8M0 scale bytes."""
+    return dtype in MX_SCALE_DTYPES
+
+
+def scale_groups(length):
+    """Number of 32-element E8M0 groups covered by ``length`` elements."""
+    if not isinstance(length, int) or length < 0:
+        raise ValueError("length must be a nonnegative integer")
+    return -(-length // MX_GROUP_SIZE)
+
+
+def scale_pairs(length):
+    """Number of 64-element blocks, i.e. the trailing ``ceil(length / 64)`` axis."""
+    if not isinstance(length, int) or length < 0:
+        raise ValueError("length must be a nonnegative integer")
+    return -(-length // MX_BLOCK_SIZE)
+
+
+# --- validation ---------------------------------------------------------------
+
+
+def require_fp8_qkv(q, k, v):
+    """Validate E4M3FN Q/K/V operands and return them unchanged.
+
+    Raises ``TypeError`` for non-tensors and ``ValueError`` for a wrong dtype or
+    a device mismatch. Shared with the FA4 DSL contract, which rejects exactly
+    the same conditions.
+    """
+    if any(not isinstance(t, torch.Tensor) for t in (q, k, v)):
+        raise TypeError("MXFP8 q/k/v must be tensors")
+    if any(t.dtype != FP8_E4M3_DTYPE for t in (q, k, v)):
+        raise ValueError("MXFP8 q/k/v must all have dtype torch.float8_e4m3fn")
+    if k.device != q.device or v.device != q.device:
+        raise ValueError("MXFP8 q/k/v must be on the same device")
+    return q, k, v
+
+
+def require_inference_only(*tensors):
+    """Reject autograd-tracked operands: MXFP8 is forward inference only.
+
+    MXFP8 has no backward kernel, so a tensor with ``requires_grad=True``
+    raises ``NotImplementedError`` on both the native and the DSL route. This
+    helper states the contract; it is not wired into any entry point yet.
+    """
+    if any(t is not None and t.requires_grad for t in tensors):
+        raise NotImplementedError(
+            "MXFP8 supports inference forward only; inputs must not require gradients"
+        )
+
+
+def require_mx_scale_tensors(scales, *, device=None):
+    """Validate the three scale members (presence, dtype, device, strides).
+
+    ``device`` is the query device the scales must live on; pass ``None`` to
+    skip that check. Negative strides and scale tensors beyond the int32 device
+    offset range are rejected, matching the FA4 DSL contract.
+    """
+    if any(t is None for t in scales):
+        raise ValueError("MXFP8 requires all three tensors in scales.q, scales.k and scales.v")
+    if any(not isinstance(t, torch.Tensor) for t in scales):
+        raise TypeError("MXFP8 dequant scales must be tensors")
+    for t in scales:
+        if not is_mx_scale_dtype(t.dtype):
+            raise ValueError("MXFP8 dequant scales must be uint8 or float8_e8m0fnu")
+        if device is not None and t.device != device:
+            raise ValueError("MXFP8 dequant scales must be on the query device")
+        if any(s < 0 for s in t.stride()):
+            raise ValueError("MXFP8 dequant scales must have nonnegative strides")
+        if t.numel() >= 2**31:
+            raise ValueError("MXFP8 scale tensors exceed the int32 device offset range")
+    return tuple(scales)
+
+
+def require_supported_head_dims(qk_dim, v_dim, *, minimum=1, maximum=256, extra=(512,)):
+    """Reject head dims outside the BF16-aligned MXFP8 forward contract.
+
+    ``q``/``k`` must share one head dim in ``[minimum, maximum]``; ``v`` may
+    differ but must stay in the same range. ``extra`` holds the exact sizes
+    outside the range that are still supported (D512). Sizes that are not
+    64-aligned are padded by the helpers below; M1 must confirm on hardware
+    which of them the MX primitives accept before this contract is wired.
+    """
+    for name, dim in (("q/k", qk_dim), ("v", v_dim)):
+        if not isinstance(dim, int) or dim <= 0:
+            raise ValueError(f"MXFP8 {name} head dimension must be a positive integer")
+        if dim in extra:
+            continue
+        if not minimum <= dim <= maximum:
+            raise ValueError(
+                f"MXFP8 {name} head dimension {dim} is outside [{minimum}, {maximum}] "
+                f"and is not one of {tuple(extra)}"
+            )
+
+
+def expected_block_scale_shapes(q, k, v, *, layout="BSND"):
+    """Return the public ``(qs, ks, vs)`` scale shapes for ``layout``.
+
+    ``G`` is ``ceil(Dqk / 64)`` and ``P`` is ``ceil(Sk / 64)``:
+
+    ==========  ==========================  ==========================  =========================
+    layout      q scale                     k scale                     v scale
+    ==========  ==========================  ==========================  =========================
+    BSND        ``[B, Sq, Hq, G, 2]``       ``[B, Sk, Hkv, G, 2]``      ``[B, P, Hkv, Dv, 2]``
+    BNSD        ``[B, Hq, Sq, G, 2]``       ``[B, Hkv, Sk, G, 2]``      ``[B, Hkv, P, Dv, 2]``
+    TND         ``[Tq, Hq, G, 2]``          ``[Tk, Hkv, G, 2]``         ``[capacity, Hkv, Dv, 2]``
+    ==========  ==========================  ==========================  =========================
+
+    Q/K are quantized along the head dimension and V along the key dimension.
+    For ``TND`` the returned V shape is the minimum capacity ``ceil(Tk / 64)``;
+    a larger capacity is accepted because each packed sequence starts a new
+    group. ``Dv`` may differ from ``Dqk``.
+    """
+    if layout not in LAYOUTS:
+        raise ValueError(f"layout must be one of {LAYOUTS}")
+    if any(not isinstance(t, torch.Tensor) for t in (q, k, v)):
+        raise TypeError("q/k/v must be tensors")
+    if q.dim() != k.dim() or k.dim() != v.dim():
+        raise ValueError("q/k/v must have the same rank")
+    if q.shape[-1] != k.shape[-1]:
+        raise ValueError("MXFP8 q/k head dimensions must match")
+    if k.shape[:-1] != v.shape[:-1]:
+        raise ValueError("MXFP8 k/v must agree outside the head dimension")
+    dqk, dv = q.shape[-1], v.shape[-1]
+    pairs = scale_pairs(dqk)
+    if layout == "TND":
+        if q.dim() != 3:
+            raise ValueError("packed TND q/k/v must be rank 3")
+        return (
+            (q.shape[0], q.shape[1], pairs, MX_PAIR),
+            (k.shape[0], k.shape[1], pairs, MX_PAIR),
+            (scale_pairs(k.shape[0]), k.shape[1], dv, MX_PAIR),
+        )
+    if q.dim() != 4:
+        raise ValueError("BSND/BNSD q/k/v must be rank 4")
+    if layout == "BSND":
+        return (
+            (q.shape[0], q.shape[1], q.shape[2], pairs, MX_PAIR),
+            (k.shape[0], k.shape[1], k.shape[2], pairs, MX_PAIR),
+            (k.shape[0], scale_pairs(k.shape[1]), k.shape[2], dv, MX_PAIR),
+        )
+    return (
+        (q.shape[0], q.shape[1], q.shape[2], pairs, MX_PAIR),
+        (k.shape[0], k.shape[1], k.shape[2], pairs, MX_PAIR),
+        (k.shape[0], k.shape[1], scale_pairs(k.shape[2]), dv, MX_PAIR),
+    )
+
+
+def validate_block_scales(scales, q, k, v, *, layout="BSND", check_head_dims=True):
+    """Validate a public ``BlockScales`` against its Q/K/V operands.
+
+    This is the shape/dtype/device/grad contract of the public layout. It
+    generalizes the FA4 DSL ``head_dim == 128`` contract to any head dimension
+    that ``require_supported_head_dims`` accepts; for ``D == 128`` the expected
+    shapes are exactly the DSL ones (``(2, 2)`` replaces the head dimension).
+    Nothing calls this yet.
+    """
+    require_fp8_qkv(q, k, v)
+    require_mx_scale_tensors(scales, device=q.device)
+    require_inference_only(q, k, v, *scales)
+    if check_head_dims:
+        require_supported_head_dims(q.shape[-1], v.shape[-1])
+    qs_shape, ks_shape, vs_shape = expected_block_scale_shapes(q, k, v, layout=layout)
+    if tuple(scales[0].shape) != tuple(qs_shape):
+        raise ValueError(
+            f"MXFP8 Q scale shape must be {tuple(qs_shape)}, got {tuple(scales[0].shape)}"
+        )
+    if tuple(scales[1].shape) != tuple(ks_shape):
+        raise ValueError(
+            f"MXFP8 K scale shape must be {tuple(ks_shape)}, got {tuple(scales[1].shape)}"
+        )
+    vs = scales[2]
+    if layout == "TND":
+        if vs.dim() != 4 or tuple(vs.shape[1:]) != tuple(vs_shape[1:]) or vs.shape[0] < vs_shape[0]:
+            raise ValueError(
+                "packed MXFP8 V scales require [capacity, Hkv, Dv, 2] with sufficient capacity"
+            )
+    elif tuple(vs.shape) != tuple(vs_shape):
+        raise ValueError(f"MXFP8 V scale shape must be {tuple(vs_shape)}, got {tuple(vs.shape)}")
+    return tuple(scales)
+
+
+# --- canonicalization and native layout ---------------------------------------
+
+
+def canonicalize_scale(scale):
+    """Return a contiguous ``uint8`` scale with 16-byte aligned storage.
+
+    Byte views avoid requiring E8M0 copy kernels while preserving the caller's
+    encoded values instead of converting them numerically. Mirrors the FA4 DSL
+    ``_resolve_mxfp8_scales(canonical=True)`` behaviour.
+    """
+    if not isinstance(scale, torch.Tensor):
+        raise TypeError("MXFP8 dequant scales must be tensors")
+    scale = scale.view(torch.uint8).contiguous()
+    if scale.numel() and scale.data_ptr() % 16:
+        scale = scale.clone(memory_format=torch.contiguous_format)
+    return scale
+
+
+def to_native_scale(scale, *, layout, role):
+    """Convert one public scale tensor to the native head-major layout.
+
+    The native entry takes ``[B, H, S, G, 2]`` for dense Q/K and
+    ``[B, H, P, Dv, 2]`` for dense V (``[T, H, G, 2]`` / ``[capacity, H, Dv, 2]``
+    when packed). ``BSND`` needs a small permute plus a copy because scales are
+    only about 1/32 of the data volume; ``BNSD`` and ``TND`` are already
+    head-major and are returned unchanged (zero copy). Paged KV scales are
+    stored in the logical sequence layout, so they follow the dense rule of
+    their layout.
+    """
+    if layout not in LAYOUTS:
+        raise ValueError(f"layout must be one of {LAYOUTS}")
+    if role not in ("q", "k", "v"):
+        raise ValueError("role must be 'q', 'k' or 'v'")
+    if not isinstance(scale, torch.Tensor):
+        raise TypeError("MXFP8 dequant scales must be tensors")
+    expected_dim = 4 if layout == "TND" else 5
+    if scale.dim() != expected_dim:
+        raise ValueError(f"{layout} {role} scales must be rank {expected_dim}")
+    if layout != "BSND":
+        return scale
+    return scale.permute(0, 2, 1, *range(3, scale.dim())).contiguous()
+
+
+def to_native_block_scales(scales, *, layout):
+    """Return ``(q, k, v)`` scale tensors in the native head-major layout."""
+    require_mx_scale_tensors(scales)
+    return tuple(
+        to_native_scale(scale, layout=layout, role=role)
+        for role, scale in zip(("q", "k", "v"), scales)
+    )
+
+
+# --- padding for head dims that are not 64-aligned -----------------------------
+
+
+def pad_qk_scale_pairs(scale, *, head_dim, fill=E8M0_ONE):
+    """Fill the E8M0 slots of a Q/K scale that only cover zero padding.
+
+    A Q/K scale holds ``ceil(D / 64)`` pairs of 32-element groups. When ``D``
+    is not a multiple of 32 the last used group is partial (its data is zero
+    padded) and when ``ceil(D / 32)`` is odd the trailing slot of the last pair
+    covers padding only; those slots are set to ``fill`` (E8M0 ``1.0``). The
+    input is returned unchanged when it has no padding slot.
+    """
+    if not isinstance(scale, torch.Tensor):
+        raise TypeError("MXFP8 dequant scales must be tensors")
+    if scale.dim() < 2:
+        raise ValueError("Q/K scales need at least the pair and group axes")
+    used = scale_groups(head_dim)
+    slots = scale.shape[-2] * scale.shape[-1]
+    if used >= slots:
+        return scale
+    result = scale.contiguous().view(torch.uint8).clone()
+    flat = result.reshape(*result.shape[:-2], slots)
+    flat[..., used:] = fill
+    return result
+
+
+def pad_v_scale_groups(scale, *, seqlen, fill=E8M0_ONE):
+    """Fill the key-axis E8M0 slots of a dense V scale that only cover padding.
+
+    Dense V scales have shape ``[..., P, Dv, 2]`` where ``P = ceil(Sk / 64)``
+    and the trailing ``2`` packs two 32-key groups. Slots at or beyond
+    ``ceil(Sk / 32)`` cover padding only and are set to ``fill``. Packed TND V
+    scales have no per-tensor key axis (every sequence starts a new group) and
+    must not be passed here.
+    """
+    if not isinstance(scale, torch.Tensor):
+        raise TypeError("MXFP8 dequant scales must be tensors")
+    if scale.dim() < 3:
+        raise ValueError("dense V scales need the key, head-dim and pair axes")
+    used = scale_groups(seqlen)
+    groups, pair = scale.shape[-3], scale.shape[-1]
+    if used >= groups * pair:
+        return scale
+    result = scale.contiguous().view(torch.uint8).clone()
+    group_index = torch.arange(groups, device=result.device).reshape(-1, 1, 1)
+    pair_index = torch.arange(pair, device=result.device).reshape(1, 1, -1)
+    padding = (group_index * pair + pair_index) >= used
+    result.masked_fill_(padding, fill)
+    return result
+
+
+def pad_v_scale_columns(scale, *, head_dim_v, align=MX_BLOCK_SIZE, fill=E8M0_ONE):
+    """Pad the ``Dv`` axis of a V scale up to ``align`` with ``fill``.
+
+    The kernel zero-pads ``V`` along ``Dv`` to a 64-element boundary, so the
+    matching scale columns must exist and encode ``1.0``. The input is returned
+    unchanged when ``head_dim_v`` is already aligned.
+    """
+    if not isinstance(scale, torch.Tensor):
+        raise TypeError("MXFP8 dequant scales must be tensors")
+    if scale.dim() < 2:
+        raise ValueError("V scales need at least the head-dim and pair axes")
+    if scale.shape[-2] != head_dim_v:
+        raise ValueError(
+            f"V scale head-dim axis is {scale.shape[-2]}, expected head_dim_v={head_dim_v}"
+        )
+    if head_dim_v % align == 0:
+        return scale
+    aligned = -(-head_dim_v // align) * align
+    result = scale.contiguous().view(torch.uint8)
+    tail_shape = list(result.shape)
+    tail_shape[-2] = aligned - head_dim_v
+    tail = torch.full(tail_shape, fill, dtype=result.dtype, device=result.device)
+    return torch.cat((result, tail), dim=-2)
