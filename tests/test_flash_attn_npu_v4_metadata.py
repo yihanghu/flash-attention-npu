@@ -204,7 +204,7 @@ def test_950_scheduler_metadata_matches_signature():
 
 
 def test_950_scheduler_metadata_quant_mode_tri_state():
-    """quant_mode is tri-state: 0/1 accepted, 2 accepted as non-tensorwise, 3 rejected."""
+    """quant_mode is tri-state: 0/1/2 accepted, 3 rejected; MX keeps the unquantized schedule."""
     if "Ascend950" not in _device_name:
         pytest.skip("Ascend950-only quant mode")
     from flash_attn_npu_4.flash_attn_npu_interface_950 import get_scheduler_metadata
@@ -222,13 +222,32 @@ def test_950_scheduler_metadata_quant_mode_tri_state():
     tensorwise = get_scheduler_metadata(**args, quant_mode=1)
     mx = get_scheduler_metadata(**args, quant_mode=2)
 
-    # Native MXFP8 follows the non-tensorwise schedule (design doc 10.4), so its
-    # metadata must be byte-identical to the unquantized one.
     assert mx.numel() == base.numel()
-    assert torch.equal(mx, base)
-    # Tensorwise FP8 keeps its own schedule, so it must stay distinguishable.
     assert tensorwise.numel() == base.numel()
-    assert not torch.equal(tensorwise, base)
+
+    # The metadata tensor embeds FAInferTilingData, which records quantMode
+    # itself, so no quantized mode can be byte-identical to mode 0. Native
+    # MXFP8 follows the non-tensorwise schedule (design doc 10.4), so it must
+    # differ from the unquantized metadata in exactly one element - the
+    # recorded mode - and nowhere in the schedule.
+    mx_diffs = (mx != base).nonzero().flatten().tolist()
+    assert len(mx_diffs) == 1, f"MX must keep the unquantized schedule, diffs at {mx_diffs}"
+    mode_pos = mx_diffs[0]
+    assert int(base[mode_pos]) == 0
+    assert int(mx[mode_pos]) == 2
+
+    # Tensorwise FP8 keeps its own schedule (tile shape / FD split), so it must
+    # stay distinguishable from both, and it records its own wire value in the
+    # very same field.
+    tw_diffs = (tensorwise != base).nonzero().flatten().tolist()
+    assert len(tw_diffs) > 1, f"tensorwise schedule must differ, diffs at {tw_diffs}"
+    assert mode_pos in tw_diffs
+    assert int(tensorwise[mode_pos]) == 1
+
+    # An explicit quant_mode=1 must reproduce the historical dtype-derived path,
+    # i.e. tensorwise FP8 behaviour is unchanged by the tri-state plumbing.
+    dtype_fp8 = get_scheduler_metadata(**args, qkv_dtype=torch.float8_e4m3fn)
+    assert torch.equal(tensorwise, dtype_fp8)
 
     with pytest.raises(RuntimeError):
         get_scheduler_metadata(**args, quant_mode=3)
