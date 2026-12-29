@@ -26,6 +26,10 @@
 // only the POD launch ABI is shared with this host TU.
 #include "mxfp8/mx_spike_args.hpp"
 
+// M2-0 gate kernel: same split, the fused AIC/AIV kernel lives in
+// mx_verify_kernel.cpp (ASC TU).
+#include "mxfp8/mx_verify_args.hpp"
+
 template <typename Writer>
 static at::Tensor GetSchedulerMetadataImpl(FAMetadataArgs args, const at::Tensor& cache_seqlens,
                                            const std::optional<at::Tensor>& cu_seqlens_q,
@@ -102,8 +106,13 @@ at::Tensor get_scheduler_metadata(int64_t batch_size, int64_t max_seqlen_q, int6
                         sq.dim() == 1 && sq.numel() == batch_size,
                     "seqused_q must be a contiguous int32 tensor of shape [batch] on NPU");
     }
-    TORCH_CHECK(quantMode == 0 || quantMode == 1, "unsupported quantization mode");
-    TORCH_CHECK(quantMode != 1 || (headdim == 128 && headdim_v == 128),
+    // Tri-state wire value: 0 = none, 1 = tensorwise FP8, 2 = native MXFP8.
+    // MX metadata is fully supported here even though mha_fwd cannot launch an
+    // MX kernel instance yet, so scheduling for MX can be prepared and tested
+    // ahead of M2.
+    TORCH_CHECK(quantMode == kQuantModeNone || quantMode == kQuantModeTensorwiseFp8 || quantMode == kQuantModeMxFp8,
+                "unsupported quantization mode");
+    TORCH_CHECK(quantMode != kQuantModeTensorwiseFp8 || (headdim == 128 && headdim_v == 128),
                 "950 V4 FP8 requires Q/K/V head dimensions of 128");
     kv_lengths = kv_lengths.contiguous();
     FAMetadataArgs args{};
@@ -428,6 +437,95 @@ std::vector<at::Tensor> mx_spike_fwd(at::Tensor q, at::Tensor q_scale, at::Tenso
             p_scale};
 }
 
+// M2-0 gate kernel (design doc 10.3). Debug entry: it runs the fused AIC/AIV
+// verification kernel of csrc/ascend950/common/mxfp8/mx_verify.hpp on already
+// padded buffers and returns the FP32 result, the LSE and the device-read-back
+// L1P P-scale tiles, so a probe can check the dynamic per-32 E8M0 P scale
+// against an independent CPU golden without any GM transit of P or P scale.
+// It is not a public API and takes no part in the BF16 / FP16 / FP8 paths.
+std::vector<at::Tensor> mx_verify_fwd(at::Tensor q, at::Tensor q_scale, at::Tensor k, at::Tensor k_scale, at::Tensor v,
+                                      at::Tensor v_scale, at::Tensor mask, double softmax_scale, double softcap,
+                                      int64_t sq, int64_t skv, int64_t dqk, int64_t dv)
+{
+    const c10::OptionalDeviceGuard device_guard(device_of(q));
+    TORCH_CHECK(q.device().type() == at::kPrivateUse1, "mx_verify_fwd requires NPU tensors");
+    const auto check = [](const at::Tensor& t, at::ScalarType dtype, const char* name) {
+        TORCH_CHECK(t.device().type() == at::kPrivateUse1 && t.scalar_type() == dtype && t.is_contiguous(), name,
+                    " must be a contiguous NPU tensor of the expected dtype");
+    };
+    check(q, at::kByte, "q");
+    check(q_scale, at::kByte, "q_scale");
+    check(k, at::kByte, "k");
+    check(k_scale, at::kByte, "k_scale");
+    check(v, at::kByte, "v");
+    check(v_scale, at::kByte, "v_scale");
+    check(mask, at::kFloat, "mask");
+
+    const auto roundUp = [](int64_t value, int64_t align) { return ((value + align - 1) / align) * align; };
+
+    TORCH_CHECK(q.dim() == 2 && k.dim() == 2 && v.dim() == 2, "q/k/v must be [rows, cols]");
+    const int64_t sq_pad = q.size(0), dqk_pad = q.size(1);
+    const int64_t kv_rows = k.size(0), dv_pad = v.size(1);
+    TORCH_CHECK(sq_pad == FaMxVerify::kQRows, "q must be padded to [kQRows, dqkPad]");
+    TORCH_CHECK(k.size(1) == dqk_pad && v.size(0) == kv_rows, "q/k/v padded shapes disagree");
+    TORCH_CHECK(kv_rows % FaMxVerify::kKvTile == 0, "k/v rows must be a whole number of KV tiles");
+    const int64_t kv_tiles = kv_rows / FaMxVerify::kKvTile;
+    TORCH_CHECK(kv_tiles >= 1 && kv_tiles <= FaMxVerify::kMaxKvTiles, "kvTiles out of gate range");
+    TORCH_CHECK(dqk_pad > 0 && dqk_pad <= 128 && dqk_pad % 64 == 0, "dqkPad must be 64-aligned and <= 128");
+    TORCH_CHECK(dv_pad > 0 && dv_pad <= 128 && dv_pad % 16 == 0, "dvPad must be 16-aligned and <= 128");
+
+    const int64_t k_groups = dqk_pad / FaMxVerify::kGroupSize;
+    const int64_t k_scale_cols = roundUp(k_groups, 2);
+    TORCH_CHECK(q_scale.dim() == 2 && q_scale.size(0) == sq_pad && q_scale.size(1) == k_scale_cols,
+                "q_scale must be [sqPad, RoundUp(dqkPad / 32, 2)]");
+    TORCH_CHECK(k_scale.dim() == 2 && k_scale.size(0) == kv_rows && k_scale.size(1) == k_scale_cols,
+                "k_scale must be [kvRows, RoundUp(dqkPad / 32, 2)]");
+    TORCH_CHECK(v_scale.dim() == 3 && v_scale.size(0) == kv_rows / (2 * FaMxVerify::kGroupSize) &&
+                    v_scale.size(1) == dv_pad && v_scale.size(2) == 2,
+                "v_scale must be [kvRows / 64, dvPad, 2]");
+    TORCH_CHECK(mask.dim() == 3 && mask.size(0) == kv_tiles && mask.size(1) == sq_pad &&
+                    mask.size(2) == FaMxVerify::kKvTile,
+                "mask must be [kvTiles, sqPad, kKvTile]");
+    TORCH_CHECK(sq > 0 && sq <= sq_pad && skv > 0 && skv <= kv_rows && dqk > 0 && dqk <= dqk_pad && dv > 0 &&
+                    dv <= dv_pad,
+                "logical extents must fit inside the padded shapes");
+
+    const auto float_options = q.options().dtype(at::kFloat);
+    const auto byte_options = q.options().dtype(at::kByte);
+    at::Tensor out = at::empty({sq_pad, dv_pad}, float_options);
+    at::Tensor lse = at::empty({sq_pad}, float_options);
+    at::Tensor readback = at::empty({kv_tiles, FaMxVerify::kReadbackBytes}, byte_options);
+
+    FaMxVerify::MxVerifyArgs args{};
+    args.qAddr = reinterpret_cast<uint64_t>(q.data_ptr());
+    args.qScaleAddr = reinterpret_cast<uint64_t>(q_scale.data_ptr());
+    args.kAddr = reinterpret_cast<uint64_t>(k.data_ptr());
+    args.kScaleAddr = reinterpret_cast<uint64_t>(k_scale.data_ptr());
+    args.vAddr = reinterpret_cast<uint64_t>(v.data_ptr());
+    args.vScaleAddr = reinterpret_cast<uint64_t>(v_scale.data_ptr());
+    args.maskAddr = reinterpret_cast<uint64_t>(mask.data_ptr());
+    args.outAddr = reinterpret_cast<uint64_t>(out.data_ptr());
+    args.lseAddr = reinterpret_cast<uint64_t>(lse.data_ptr());
+    args.readbackAddr = reinterpret_cast<uint64_t>(readback.data_ptr());
+    args.sq = static_cast<uint32_t>(sq);
+    args.skv = static_cast<uint32_t>(skv);
+    args.dqk = static_cast<uint32_t>(dqk);
+    args.dv = static_cast<uint32_t>(dv);
+    args.kvTiles = static_cast<uint32_t>(kv_tiles);
+    args.sqPad = static_cast<uint32_t>(sq_pad);
+    args.dqkPad = static_cast<uint32_t>(dqk_pad);
+    args.dvPad = static_cast<uint32_t>(dv_pad);
+    args.softmaxScale = static_cast<float>(softmax_scale);
+    args.softcap = static_cast<float>(softcap);
+
+    const auto current = c10_npu::getCurrentNPUStream();
+    FaMxVerify::mx_verify_launch(args, reinterpret_cast<void*>(current.stream(false)));
+    for (const auto& tensor : {q, q_scale, k, k_scale, v, v_scale, mask, out, lse, readback}) {
+        c10_npu::NPUCachingAllocator::recordStream(tensor.storage().data_ptr(), current);
+    }
+    return {out.narrow(0, 0, sq).narrow(1, 0, dv).contiguous(), lse.narrow(0, 0, sq).contiguous(), readback};
+}
+
 PYBIND11_MODULE(flash_attn_npu_4_950, m)
 {
     fa_profile::RegisterProfilingCallback();
@@ -439,7 +537,10 @@ PYBIND11_MODULE(flash_attn_npu_4_950, m)
           py::arg("window_size_left"), py::arg("window_size_right"), py::arg("softcap"), py::arg("num_splits"),
           py::arg("pack_gqa"), py::arg("learnable_sink"), py::arg("return_lse"), py::arg("scheduler_metadata"),
           py::arg("layout"), py::arg("q_descale"), py::arg("k_descale"), py::arg("v_descale"),
-          py::arg("build_scheduler_metadata") = false);
+          py::arg("build_scheduler_metadata") = false,
+          // Native MXFP8 E8M0 block scales; appended so the historical
+          // positional order is unchanged.
+          py::arg("mx_scale_q") = py::none(), py::arg("mx_scale_k") = py::none(), py::arg("mx_scale_v") = py::none());
     m.def("bwd", &mha_bwd, "Backward pass (Ascend 950)");
     m.def("get_scheduler_metadata", &get_scheduler_metadata, "Precompute scheduler metadata", py::arg("batch_size"),
           py::arg("max_seqlen_q"), py::arg("max_seqlen_k"), py::arg("num_heads_q"), py::arg("num_heads_kv"),
@@ -455,4 +556,8 @@ PYBIND11_MODULE(flash_attn_npu_4_950, m)
     m.def("mx_spike_fwd", &mx_spike_fwd, "M1 native-MXFP8 spike (padded single-tile prototype)", py::arg("q"),
           py::arg("q_scale"), py::arg("k"), py::arg("k_scale"), py::arg("v"), py::arg("v_scale"), py::arg("mask"),
           py::arg("softmax_scale"), py::arg("sq"), py::arg("skv"), py::arg("dqk"), py::arg("dv"));
+    // M2-0 gate kernel debug entry (design doc 10.3); not a public API.
+    m.def("mx_verify_fwd", &mx_verify_fwd, "M2-0 MXFP8 gate kernel (fused AIC/AIV, no P GM transit)", py::arg("q"),
+          py::arg("q_scale"), py::arg("k"), py::arg("k_scale"), py::arg("v"), py::arg("v_scale"), py::arg("mask"),
+          py::arg("softmax_scale"), py::arg("softcap"), py::arg("sq"), py::arg("skv"), py::arg("dqk"), py::arg("dv"));
 }

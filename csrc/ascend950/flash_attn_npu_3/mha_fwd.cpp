@@ -23,6 +23,8 @@
 #include <torch/extension.h>
 
 #include "../../profiling/fa_profiled_command.hpp"
+// Tri-state quantization mode (single source of truth).
+#include "../common/quant_mode.hpp"
 #include "acl/acl.h"
 #include "fwd_dispatch.hpp"
 #include "tiling.cpp"
@@ -53,7 +55,12 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
         std::optional<at::Tensor> v_descale_, std::optional<float> softmax_scale_, bool is_causal,
         int64_t window_size_left, int64_t window_size_right, int64_t attention_chunk, float softcap,
         bool is_rotary_interleaved, std::optional<at::Tensor> scheduler_metadata_, int64_t num_splits,
-        std::optional<bool> pack_gqa_, int64_t sm_margin, bool return_softmax_lse, int64_t layout)
+        std::optional<bool> pack_gqa_, int64_t sm_margin, bool return_softmax_lse, int64_t layout,
+        // Native MXFP8 E8M0 block scales (design doc 3.2/10). Appended at the end of the
+        // signature so every positional caller and the existing pybind argument order
+        // stay valid.
+        std::optional<at::Tensor> mx_scale_q_ = std::nullopt, std::optional<at::Tensor> mx_scale_k_ = std::nullopt,
+        std::optional<at::Tensor> mx_scale_v_ = std::nullopt)
 {
     // ============================================================
     // 0. Device guard + stream + AIC core count
@@ -68,15 +75,69 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
     auto q_dtype = q.dtype();
     const bool is_bf16 = (q_dtype == torch::kBFloat16);
     const bool is_fp16 = (q_dtype == torch::kFloat16);
-    const uint32_t quantMode = q_dtype == at::ScalarType::Float8_e4m3fn ? 1U : 0U;
-    TORCH_CHECK(is_bf16 || is_fp16 || quantMode == 1, "FlashAttention only supports FP16, BF16 and FP8_E4M3FN inputs");
+    // The quantization mode is a tri-state (see csrc/ascend950/common/quant_mode.hpp).
+    // It must never be inferred from the Q/K/V dtype alone: native MXFP8 stores
+    // float8_e4m3_t data exactly like tensorwise FP8, but needs a completely
+    // different schedule (dynamic P scale in L1P, unquantized LSE denominator,
+    // non-FP8 FlashDecode layout). The *scale kind* is what selects the mode.
+    const bool data_is_fp8 = q_dtype == at::ScalarType::Float8_e4m3fn;
+    auto is_e8m0 = [](const std::optional<at::Tensor>& scale) {
+        return scale.has_value() &&
+               (scale->scalar_type() == at::kByte || scale->scalar_type() == at::ScalarType::Float8_e8m0fnu);
+    };
+    auto is_fp32 = [](const std::optional<at::Tensor>& scale) {
+        return scale.has_value() && scale->scalar_type() == at::kFloat;
+    };
+    const bool any_mx_slot = mx_scale_q_.has_value() || mx_scale_k_.has_value() || mx_scale_v_.has_value();
+    // E8M0 bytes arriving on the descale slots are MX block scales, not
+    // tensorwise FP32 descales.
+    const bool mx_on_descale_slot = is_e8m0(q_descale_) || is_e8m0(k_descale_) || is_e8m0(v_descale_);
+    const bool has_fp32_descale = is_fp32(q_descale_) || is_fp32(k_descale_) || is_fp32(v_descale_);
+    const bool any_descale = q_descale_.has_value() || k_descale_.has_value() || v_descale_.has_value();
+    const bool mx_mode = any_mx_slot || mx_on_descale_slot;
+    const uint32_t quantMode = mx_mode ? kQuantModeMxFp8 : (data_is_fp8 ? kQuantModeTensorwiseFp8 : kQuantModeNone);
+    // Tensorwise FP8 is the only mode whose schedule, epilogue and FlashDecode
+    // layout are already implemented. Everything that used to test
+    // `quantMode == 0` / `quantMode == 1` must test this flag instead, so that
+    // native MXFP8 (which stores FP8 data but follows the non-tensorwise
+    // schedule) is not handed the tensorwise path.
+    const bool tensorwiseFp8 = quantMode == kQuantModeTensorwiseFp8;
+    TORCH_CHECK(is_bf16 || is_fp16 || data_is_fp8, "FlashAttention only supports FP16, BF16 and FP8_E4M3FN inputs");
+    TORCH_CHECK(!has_fp32_descale || data_is_fp8, "descales are only supported for FP8_E4M3FN inputs");
+    TORCH_CHECK(!any_descale || data_is_fp8 || mx_mode, "descales are only supported for FP8_E4M3FN inputs");
+    TORCH_CHECK(!mx_mode || data_is_fp8, "native MXFP8 (quantMode=2) requires Float8_e4m3fn query/key/value data");
+    TORCH_CHECK(!(mx_mode && has_fp32_descale),
+                "native MXFP8 E8M0 block scales and tensorwise FP32 descales are mutually exclusive");
+    TORCH_CHECK(!(any_mx_slot && mx_on_descale_slot),
+                "pass native MXFP8 block scales either on mx_scale_q/k/v or on the descale slots, not both");
+    for (const auto& [scale, name] : {std::pair{&mx_scale_q_, "mx_scale_q"}, std::pair{&mx_scale_k_, "mx_scale_k"},
+                                      std::pair{&mx_scale_v_, "mx_scale_v"}}) {
+        if (!scale->has_value()) {
+            continue;
+        }
+        TORCH_CHECK((*scale)->device() == q.device(), name, " must be on the query NPU device");
+        TORCH_CHECK((*scale)->is_contiguous(), name, " must be contiguous");
+        TORCH_CHECK(is_e8m0(*scale), name, " must hold E8M0 bytes (torch.uint8 or torch.float8_e8m0fnu)");
+    }
+    if (mx_mode) {
+        // The launch contract is wired (FwdLaunchArgs::q/k/v_mx_scale_device,
+        // kQuantModeMxFp8, tri-state tiling and metadata), but no native MX
+        // kernel instance exists yet. Reject before any device work so an MX
+        // call can never be misread as tensorwise FP8 or silently fall back to
+        // a BF16 kernel.
+        TORCH_CHECK(false, "native MXFP8 (quantMode=2) has no kernel instance yet: mha_fwd cannot run it. "
+                           "Use get_scheduler_metadata(quant_mode=2) for MX scheduler metadata, or the "
+                           "catlass_dsl MXFP8 path for MX attention.");
+    }
     TORCH_CHECK(q.device().type() == at::kPrivateUse1, "query must be on NPU");
     TORCH_CHECK(k.device() == q.device() && v.device() == q.device(),
                 "query, key and value must be on the same NPU device");
     TORCH_CHECK(k.dtype() == q_dtype, "query and key must have the same dtype");
     TORCH_CHECK(v.dtype() == q_dtype, "query and value must have the same dtype");
     CHECK_CONTIGUOUS(q);
-    if (!page_table_.has_value() || quantMode == 1) {
+    // Both FP8 modes read K/V with fixed strides, so only the unquantized path
+    // may accept a non-contiguous paged cache.
+    if (!page_table_.has_value() || quantMode != kQuantModeNone) {
         CHECK_CONTIGUOUS(k);
         CHECK_CONTIGUOUS(v);
     }
@@ -87,8 +148,7 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
     TORCH_CHECK(!leftpad_k_.has_value(), "950 backend (v3) does not support leftpad_k");
     TORCH_CHECK(!rotary_cos_.has_value() && !rotary_sin_.has_value() && !seqlens_rotary_.has_value(),
                 "950 backend (v3) does not support rotary embedding");
-    TORCH_CHECK(quantMode == 1 || (!q_descale_ && !k_descale_ && !v_descale_),
-                "descales are only supported for FP8_E4M3FN inputs");
+    // (The descale-slot dtype rules live next to the mode derivation above.)
     TORCH_CHECK(attention_chunk == 0, "950 backend (v3) does not support attention_chunk");
     TORCH_CHECK(num_splits >= 0 && num_splits <= static_cast<int64_t>(blockDim),
                 "950 backend (v3) requires num_splits in [0, ", blockDim, "]");
@@ -109,7 +169,9 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
     TORCH_CHECK(!k_new_.has_value() && !v_new_.has_value() && !q_v_.has_value() && !cu_seqlens_k_new_.has_value() &&
                     !kv_batch_idx_.has_value(),
                 "950 backend (v3) does not support KV-cache update inputs");
-    if (num_splits > 1 && quantMode != 0) {
+    // Only the tensorwise FlashDecode instance exists, so the restriction is
+    // kept for both FP8 modes.
+    if (num_splits > 1 && quantMode != kQuantModeNone) {
         TORCH_CHECK(paged_KV && is_varlen_q, "950 backend (v3) FP8 num_splits>1 requires paged KV cache and "
                                              "TND varlen query");
     }
@@ -274,7 +336,9 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
         TORCH_CHECK(page_table.size(0) == batch_size, "page_table batch dimension must match query batch size");
     }
 
-    TORCH_CHECK(quantMode == 0 || (head_size_q == 128 && head_size_v == 128),
+    // Only the implemented tensorwise FP8 kernels require D == Dv == 128;
+    // native MXFP8 is sized by the MX L1 plan instead (design doc 10.2).
+    TORCH_CHECK(!tensorwiseFp8 || (head_size_q == 128 && head_size_v == 128),
                 "950 V3 FP8 requires Q/K/V head dimensions of 128");
     GM_ADDR qDescale = nullptr;
     GM_ADDR kDescale = nullptr;
@@ -292,7 +356,7 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
     set_descale(q_descale_, qDescale);
     set_descale(k_descale_, kDescale);
     set_descale(v_descale_, vDescale);
-    const auto out_dtype = quantMode == 1 ? at::kBFloat16 : q.scalar_type();
+    const auto out_dtype = tensorwiseFp8 ? at::kBFloat16 : q.scalar_type();
 
     std::vector<int64_t> output_sizes(q.sizes().begin(), q.sizes().end());
     output_sizes.back() = head_size_v;
@@ -367,7 +431,7 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
         is_local = maskDer.is_local;
         const bool hasMask = maskDer.maskType != 0u;
         // The AICPU selects splits asynchronously. Reserve workspace only for eligible launches.
-        metadataDecode = quantMode == 0 && num_splits == 0 && !is_local && seqlen_q > 0 && seqlen_q <= 16 &&
+        metadataDecode = !tensorwiseFp8 && num_splits == 0 && !is_local && seqlen_q > 0 && seqlen_q <= 16 &&
                          seqlen_q * (num_heads / num_heads_k) <= 128 &&
                          static_cast<int64_t>(batch_size) * num_heads_k <= MAX_FD_COMBINE_TASK_NUM &&
                          (kvSeqlenBound == 0 || kvSeqlenBound >= 1024);
@@ -379,7 +443,7 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
         tilingDevice = metaBase + fa_metadata::TilingOffset(hasMask);
         // D512 masks are positional: neither metadata nor the host path needs
         // the cached 2048x2048 triu matrix. Legacy dimensions keep it.
-        if (hasMask && quantMode == 0 && !d512_heads) {
+        if (hasMask && !tensorwiseFp8 && !d512_heads) {
             mask_npu_tensor = MakeDeviceTriuMask();
             maskDevice = static_cast<uint8_t*>(mask_npu_tensor.data_ptr());
         }
@@ -444,7 +508,7 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
             min_q_seqlen = std::min(min_q_seqlen, q_len);
             max_q_seqlen = std::max(max_q_seqlen, q_len);
         }
-        const bool fd_shape_supported = !is_local && (quantMode == 0 || (paged_KV && is_varlen_q)) &&
+        const bool fd_shape_supported = !is_local && (!tensorwiseFp8 || (paged_KV && is_varlen_q)) &&
                                         min_q_seqlen > 0 && max_q_seqlen <= 16 && max_kv_seqlen >= 1024;
         const bool flash_decode = num_splits != 1 && fd_shape_supported;
 
@@ -475,7 +539,7 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
         tiling_dev = tiling_cpu.to(at::Device(at::kPrivateUse1));
         tilingDevice = static_cast<uint8_t*>(tiling_dev.data_ptr());
 
-        if ((is_causal || is_local) && quantMode == 0 && !d512_heads) {
+        if ((is_causal || is_local) && !tensorwiseFp8 && !d512_heads) {
             mask_npu_tensor = MakeDeviceTriuMask();
             maskDevice = static_cast<uint8_t*>(mask_npu_tensor.data_ptr());
         }
@@ -594,7 +658,7 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
     // fail graph capture with a device error.
     fa_profile::RunAiCore(
         "ascendc_fa_infer", fwdArgs.stream, fwdArgs.block_dim,
-        {quantMode == 1 ? "950/FA3/FAInferDnQuant" : "950/FA3/FAInfer",
+        {tensorwiseFp8 ? "950/FA3/FAInferDnQuant" : "950/FA3/FAInfer",
          FA_DFX_IN({"q", q}, {"k", k}, {"v", v}, mask_npu_tensor, {"page_table", page_table},
                    {"cu_seqlens_q", cu_seqlens_q}, {"cu_seqlens_k", cu_seqlens_k}, {"seqused_q", seqused_q_},
                    {"seqused_k", seqlens_k}, {"scheduler_metadata", scheduler_metadata_}, {"q_descale", q_descale_},

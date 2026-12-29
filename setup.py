@@ -601,6 +601,10 @@ class BishengBuildExt(build_ext):
             "fag_cast_ub_plan.hpp",
             "fag_det_schedule_host.hpp",
             "../../fag_tensor_strides.h",
+            # Shared tri-state quantization mode; fa_metadata.aicpu includes it
+            # from the 950 backends, so a change must invalidate the AICPU
+            # object here as well.
+            "../common/quant_mode.hpp",
         ):
             header = os.path.join(src_dir, name)
             if os.path.exists(header):
@@ -999,6 +1003,11 @@ src_ascend950_v4 += glob.glob(
 # M1 native-MXFP8 spike launcher (ASC TU; host TU must not use <<<>>>).
 src_ascend950_v4 += glob.glob(
     os.path.join(this_dir, "csrc/ascend950/flash_attn_npu_4", "mx_spike_kernel.cpp"), recursive=True
+)
+# M2-0 MXFP8 gate kernel launcher (ASC TU; host TU must not use <<<>>>).
+src_ascend950_v4 += glob.glob(
+    os.path.join(this_dir, "csrc/ascend950/flash_attn_npu_4", "mx_verify_kernel.cpp"),
+    recursive=True,
 )
 
 if BUILD_EXTENSIONS:

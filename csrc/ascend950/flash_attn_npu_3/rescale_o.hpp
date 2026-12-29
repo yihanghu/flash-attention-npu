@@ -25,13 +25,20 @@
 #include "catlass/matrix_coord.hpp"
 #include "tla/tensor.hpp"
 #include "tla/layout.hpp"
+// Tri-state quantization mode. `ElementKV` alone cannot select the
+// epilogue: native MXFP8 stores float8_e4m3_t exactly like tensorwise
+// FP8, but must keep the unquantized epilogue (2 OTmp stages, cast on
+// the final output, no fixed 1/256 P scale in the LSE denominator).
+#include "../common/quant_mode.hpp"
 
 namespace Catlass::Epilogue::Block {
 
 template <class ElementO_, class ElementOTmp_, class ElementS_, class ElementKV_, class TileCopy_,
-          class OTmpSrcPos_ // the src TPosition of pv res, viable configurations: GM/L0C
+          class OTmpSrcPos_, // the src TPosition of pv res, viable configurations: GM/L0C
+          class QuantTag_    // fa_quant::QuantKindTag<...>: the authoritative quantization mode
           >
-class BlockEpilogue<EpilogueFARescaleO, ElementO_, ElementOTmp_, ElementS_, ElementKV_, TileCopy_, OTmpSrcPos_> {
+class BlockEpilogue<EpilogueFARescaleO, ElementO_, ElementOTmp_, ElementS_, ElementKV_, TileCopy_, OTmpSrcPos_,
+                    QuantTag_> {
   public:
     using DispatchPolicy = EpilogueFARescaleO;
     using ElementKV = ElementKV_;
@@ -41,10 +48,14 @@ class BlockEpilogue<EpilogueFARescaleO, ElementO_, ElementOTmp_, ElementS_, Elem
     using SMDtype = ElementS_;
     using TileCopy = TileCopy_;
     using OTmpSrcPos = OTmpSrcPos_;
+    using QuantTag = QuantTag_;
 
     using CopyUbToGmO = typename TileCopy::CopyUbToGmO;
 
-    static constexpr bool FULL_QUANT_FP8 = std::is_same_v<ElementKV, float8_e4m3_t>;
+    // Authoritative mode. Never derived from `ElementKV`: both FP8 modes store
+    // float8_e4m3_t, and MX must not inherit the tensorwise epilogue.
+    static constexpr fa_quant::QuantKind kQuantKind = QuantTag::value;
+    static constexpr bool FULL_QUANT_FP8 = kQuantKind == fa_quant::QuantKind::TensorwiseFp8;
     static constexpr uint32_t UB_OTMP_BUF_STAGES = FULL_QUANT_FP8 ? 1 : 2;
     static constexpr float P_SCALE_RECIPROCAL = 1.0f / 256.0f;
     static constexpr uint32_t UB_UINT8_BLOCK_SIZE = 32768;

@@ -8,13 +8,11 @@
 #include <type_traits>
 #include "acl/acl.h"
 #include "kernel_common.hpp" // Format / CacheMode / PageShape / MaskCategory / CacheLayout
-
-// quantMode values shared by the host entry and the ASC dispatch TUs. The host
-// derives 0 (BF16/FP16) and 1 (tensorwise FP8) from the input dtype; 2 is
-// reserved for native MXFP8 and is rejected until an MX kernel instance exists.
-constexpr uint32_t kQuantModeNone = 0;
-constexpr uint32_t kQuantModeTensorwiseFp8 = 1;
-constexpr uint32_t kQuantModeMxFp8 = 2;
+// Tri-state quantMode values shared by the host entry and the ASC dispatch
+// TUs. The host derives 0 (BF16/FP16) and 1 (tensorwise FP8) from the input
+// dtype and the supplied scale kind; 2 (native MXFP8) is wired through the
+// launch ABI but has no kernel instance yet.
+#include "../common/quant_mode.hpp"
 
 struct FwdLaunchArgs {
     bool is_bf16;
@@ -41,6 +39,7 @@ struct FwdLaunchArgs {
     uint8_t* tiling_device;
     uint8_t* runtime_tiling_device;
     int64_t kv_seqlen_allocated; // allocated KV sequence length (BNSD head plane)
+    // Tri-state: kQuantModeNone / kQuantModeTensorwiseFp8 / kQuantModeMxFp8.
     uint32_t quant_mode = 0;
     uint8_t* q_descale_device = nullptr;
     uint8_t* k_descale_device = nullptr;
@@ -48,12 +47,12 @@ struct FwdLaunchArgs {
     FAInferRuntimeData fp8_runtime{};
     FwdStorageParams storage{};
     bool kv_bnbd = false;
-    // M1 spike (T1): native MXFP8 block scales. E8M0 bytes in the native
-    // head-major GM layout of csrc/ascend950/common/mxfp8/mx_layout.hpp,
-    // appended after kv_bnbd so the existing launch ABI is untouched. No kernel
-    // consumes them yet: launch_fwd_dispatch() rejects
-    // quant_mode == kQuantModeMxFp8 instead of falling back to a BF16/FP8
-    // kernel, and the host entry rejects MX-shaped scale tensors.
+    // Native MXFP8 block scales: E8M0 bytes in the native head-major GM layout
+    // of csrc/ascend950/common/mxfp8/mx_layout.hpp, appended after kv_bnbd so
+    // the existing launch ABI is untouched. Only consumed when
+    // quant_mode == kQuantModeMxFp8; launch_fwd_dispatch() rejects that mode
+    // instead of falling back to a BF16/FP8 kernel, and the host entry rejects
+    // MX before reaching here until an MX kernel instance exists.
     uint8_t* q_mx_scale_device = nullptr;
     uint8_t* k_mx_scale_device = nullptr;
     uint8_t* v_mx_scale_device = nullptr;

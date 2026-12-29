@@ -23,15 +23,29 @@
 #include "tilingdata.h"
 #include "kernel_common.hpp"
 
-template <class ElementO, bool OutputLse, uint32_t quantMode = 0, bool DenseBsnd = false>
+#include "../common/quant_mode.hpp"
+
+template <class ElementO, bool OutputLse, fa_quant::QuantKind quantKind = fa_quant::QuantKind::None,
+          bool DenseBsnd = false>
 class FlashDecodeCombine950 {
   public:
-    static constexpr bool FULL_QUANT_FP8 = quantMode == 1;
+    // Tri-state quantization kind instead of a binary "is it FP8" test.
+    // Tensorwise FP8 keeps its 32-aligned partial-row split and its
+    // params.fp8Runtime reads; MX and the unquantized path share the
+    // runtimeTiling / params.storage layout, so an MX instance never touches
+    // params.fp8Runtime (which the host does not populate for MX).
+    static constexpr fa_quant::QuantKind kQuantKind = quantKind;
+    static constexpr bool FULL_QUANT_FP8 = kQuantKind == fa_quant::QuantKind::TensorwiseFp8;
+    static constexpr bool MX_QUANT = kQuantKind == fa_quant::QuantKind::MxFp8;
     static constexpr uint32_t MAX_SPLIT_NUM = MAX_FD_ACTIVE_CORE_NUM;
     static constexpr uint32_t MAX_ROW_TILE = FD_COMBINE_ROW_TILE;
     static constexpr uint32_t MAX_HEAD_DIM = 512U;
     static constexpr uint32_t FLOATS_PER_BLOCK = 8U;
     static constexpr uint32_t PARTIAL_ROW_SPLIT_ALIGN = FULL_QUANT_FP8 ? 32U : FLOATS_PER_BLOCK;
+    // MX writes FP32 partial rows exactly like the unquantized path, so it must
+    // keep the 8-float partial-row split and never the tensorwise 32-aligned one.
+    static_assert(!MX_QUANT || PARTIAL_ROW_SPLIT_ALIGN == FLOATS_PER_BLOCK,
+                  "MX FlashDecode combine must keep the unquantized partial-row split");
     static constexpr uint32_t MAX_LSE_ELEMS = MAX_SPLIT_NUM * MAX_ROW_TILE;
     static constexpr uint32_t MAX_O_ELEMS = MAX_ROW_TILE * MAX_HEAD_DIM;
     static constexpr uint32_t MAX_O_INPUT_ELEMS = FD_COMBINE_O_INPUT_ELEMS;
@@ -79,6 +93,8 @@ class FlashDecodeCombine950 {
         if constexpr (FULL_QUANT_FP8) {
             allowFlashDecode = params.fp8Runtime.allowFlashDecode;
         } else {
+            // None and MxFp8: the host fills params.runtimeTiling for both, so an
+            // MX instance reads the same non-FP8 layout as BF16.
             const auto* runtimeTiling = reinterpret_cast<__gm__ const FAInferRuntimeData*>(params.runtimeTiling);
             allowFlashDecode = runtimeTiling->allowFlashDecode;
         }

@@ -138,14 +138,18 @@ constexpr uint32_t L1ScaleTileBytesB(uint32_t groups, uint32_t cols)
 
 // ─── compile-time guards ────────────────────────────────────────────────────
 
-constexpr uint32_t L1ScaleOffsetA(uint32_t row, uint32_t group, uint32_t groups)
+// CATLASS_HOST_DEVICE because the AIV quantizer writes the L1P P-scale staging
+// buffer straight into zZ order with this offset: a plain constexpr helper is
+// host-only, and calling it from __aicore__ code leaves an undefined symbol at
+// device link time.
+CATLASS_HOST_DEVICE constexpr uint32_t L1ScaleOffsetA(uint32_t row, uint32_t group, uint32_t groups)
 {
     return (row % SCALE_ROWS_PER_BLOCK) * SCALE_GROUPS_PER_BLOCK + (group % SCALE_GROUPS_PER_BLOCK) +
            (row / SCALE_ROWS_PER_BLOCK) * RoundUp<SCALE_GROUPS_PER_BLOCK>(groups) * SCALE_ROWS_PER_BLOCK +
            (group / SCALE_GROUPS_PER_BLOCK) * SCALE_BLOCK_BYTES;
 }
 
-constexpr uint32_t L1ScaleOffsetB(uint32_t group, uint32_t col, uint32_t groups)
+CATLASS_HOST_DEVICE constexpr uint32_t L1ScaleOffsetB(uint32_t group, uint32_t col, uint32_t groups)
 {
     return (group % SCALE_GROUPS_PER_BLOCK) + (col % SCALE_ROWS_PER_BLOCK) * SCALE_GROUPS_PER_BLOCK +
            (group / SCALE_GROUPS_PER_BLOCK) * SCALE_BLOCK_BYTES +

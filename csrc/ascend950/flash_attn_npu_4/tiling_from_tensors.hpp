@@ -10,6 +10,9 @@
 #include <c10/util/Optional.h>
 
 #include "tilingdata.h"
+// Tri-state quantization mode; `FAInferContext::quantMode` is authoritative and
+// `dataType` only records the Q/K/V storage dtype.
+#include "../common/quant_mode.hpp"
 
 namespace flash_attn_npu_950_v4 {
 struct SeqlenScratch {
@@ -86,6 +89,7 @@ fill_inference_context(optiling::FAInferContext& ctx, SeqlenScratch& scratch, co
                        bool is_local, int64_t window_size_left, int64_t window_size_right, bool is_varlen_q,
                        bool is_bf16, int batch_size, int seqlen_q, int num_heads, int num_heads_k, int head_size_q,
                        int head_size_v, float softmax_scale, float softcapValue, bool lse_flag, FwdLayout layout,
+                       // Tri-state wire value: kQuantModeNone / kQuantModeTensorwiseFp8 / kQuantModeMxFp8.
                        uint32_t quantMode = 0) // TND (varlen), BSND (B,S,H,D) or BNSD (B,H,S,D)
 {
     if (is_varlen_q) {
@@ -199,8 +203,13 @@ fill_inference_context(optiling::FAInferContext& ctx, SeqlenScratch& scratch, co
         ctx.windowSizeLeft = 0;
         ctx.windowSizeRight = 0;
     }
-    ctx.dataType =
-        quantMode == 1 ? optiling::DataType::FP8 : (is_bf16 ? optiling::DataType::BF16 : optiling::DataType::FP16);
+    // Both FP8 modes store float8_e4m3_t data, so `dataType` cannot select a
+    // schedule: only `quantMode` may. Native MXFP8 (quantMode == 2) records
+    // FP8 storage but follows the non-tensorwise schedule.
+    ctx.quantMode = fa_quant::FromWire(quantMode);
+    ctx.dataType = fa_quant::IsQuantized(ctx.quantMode)
+                       ? optiling::DataType::FP8
+                       : (is_bf16 ? optiling::DataType::BF16 : optiling::DataType::FP16);
     ctx.pagedCacheFlag = paged_KV;
     ctx.lseFlag = lse_flag;
     ctx.layout = layout; // TND (varlen), BSND (B,S,H,D) or BNSD (B,H,S,D)

@@ -47,6 +47,44 @@ _LAYOUT_BSND = 1
 _LAYOUT_BNSD = 2
 
 
+# ─── tri-state quantization mode (csrc/ascend950/common/quant_mode.hpp) ───
+# The Q/K/V dtype alone must never select the schedule: native MXFP8 stores
+# float8_e4m3fn data exactly like tensorwise FP8. The *scale kind* does.
+_QUANT_MODE_NONE = 0
+_QUANT_MODE_TENSORWISE_FP8 = 1
+_QUANT_MODE_MXFP8 = 2
+
+
+def _is_e8m0_scale(scale):
+    """True for an E8M0 block-scale tensor (uint8 bytes or float8_e8m0fnu)."""
+    if scale is None:
+        return False
+    e8m0 = getattr(torch, "float8_e8m0fnu", None)
+    return scale.dtype == torch.uint8 or (e8m0 is not None and scale.dtype == e8m0)
+
+
+def _quant_mode(
+    q,
+    q_descale=None,
+    k_descale=None,
+    v_descale=None,
+    mx_scale_q=None,
+    mx_scale_k=None,
+    mx_scale_v=None,
+):
+    """Return the wire quantization mode for this call.
+
+    E8M0 bytes on either the native ``mx_scale_*`` slots or the descale slots
+    select native MXFP8; otherwise FP8 data means tensorwise FP8 and anything
+    else is unquantized.
+    """
+    if any(x is not None for x in (mx_scale_q, mx_scale_k, mx_scale_v)):
+        return _QUANT_MODE_MXFP8
+    if any(_is_e8m0_scale(x) for x in (q_descale, k_descale, v_descale)):
+        return _QUANT_MODE_MXFP8
+    return _QUANT_MODE_TENSORWISE_FP8 if q.dtype == torch.float8_e4m3fn else _QUANT_MODE_NONE
+
+
 def _backward_head_dims(qk_dim, v_dim):
     """Round asymmetric backward inputs up to an implemented head-dim bucket."""
     if not 0 < v_dim < qk_dim <= 512:
@@ -272,6 +310,7 @@ def get_scheduler_metadata(
     seqlen_k_per_split: Optional[int] = None,
     _arch: Optional[int] = None,
     qkv_dtype: Optional[torch.dtype] = None,
+    quant_mode: Optional[int] = None,
 ):
     """Precompute Ascend 950 FA4 metadata using the Tri Dao FA4 signature.
 
@@ -328,7 +367,9 @@ def get_scheduler_metadata(
         pack_gqa,
         0,
         seqused_q,
-        int(qkv_dtype == torch.float8_e4m3fn),
+        (_QUANT_MODE_TENSORWISE_FP8 if qkv_dtype == torch.float8_e4m3fn else _QUANT_MODE_NONE)
+        if quant_mode is None
+        else quant_mode,
         cu_seqlens_k=cu_seqlens_k,
     )
 
@@ -366,6 +407,9 @@ def _flash_attn_forward(
     k_descale: Optional[torch.Tensor] = None,
     v_descale: Optional[torch.Tensor] = None,
     build_scheduler_metadata: bool = False,
+    mx_scale_q: Optional[torch.Tensor] = None,
+    mx_scale_k: Optional[torch.Tensor] = None,
+    mx_scale_v: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     if qv is not None:
         raise NotImplementedError("Ascend950 FA4 forward does not support qv")
@@ -407,6 +451,9 @@ def _flash_attn_forward(
         k_descale,
         v_descale,
         build_scheduler_metadata=build_scheduler_metadata,
+        mx_scale_q=mx_scale_q,
+        mx_scale_k=mx_scale_k,
+        mx_scale_v=mx_scale_v,
     )
 
     return out_t, softmax_lse
@@ -1273,11 +1320,17 @@ def _flash_attn_forward_fake(
     k_descale: Optional[torch.Tensor] = None,
     v_descale: Optional[torch.Tensor] = None,
     build_scheduler_metadata: bool = False,
+    mx_scale_q: Optional[torch.Tensor] = None,
+    mx_scale_k: Optional[torch.Tensor] = None,
+    mx_scale_v: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Metadata-only fake for V4 A3 forward returning (out, softmax_lse)."""
     is_varlen_q = cu_seqlens_q is not None
     head_size_v = v.shape[-1]
-    out_dtype = torch.bfloat16 if q.dtype == torch.float8_e4m3fn else q.dtype
+    # Only tensorwise FP8 narrows the output to BF16; native MXFP8 keeps the
+    # caller's dtype, exactly like the C++ entry.
+    mode = _quant_mode(q, q_descale, k_descale, v_descale, mx_scale_q, mx_scale_k, mx_scale_v)
+    out_dtype = torch.bfloat16 if mode == _QUANT_MODE_TENSORWISE_FP8 else q.dtype
 
     if is_varlen_q:
         total_q = q.shape[0]

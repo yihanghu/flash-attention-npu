@@ -119,7 +119,14 @@ void launch_fwd_impl(const FwdLaunchArgs& a)
 // gnu::used forces emission (no device TU calls it directly).
 [[gnu::used]] inline void launch_fwd_dispatch(const FwdLaunchArgs& a)
 {
-    if (a.quant_mode == 1) {
+    if (a.quant_mode == kQuantModeMxFp8) {
+        // No native MX kernel instance exists for FA3 yet. Trap instead of
+        // falling through to the BF16/FP8 kernels below; the host entry rejects
+        // MX before reaching here, so this is the last-resort guard against a
+        // silent non-MX launch.
+        __builtin_trap();
+    }
+    if (a.quant_mode == kQuantModeTensorwiseFp8) {
         if (a.layout == Format::TND) {
             launch_fwd_impl<float8_e4m3_t, Format::TND>(a);
         } else if (a.layout == Format::BNSD) {

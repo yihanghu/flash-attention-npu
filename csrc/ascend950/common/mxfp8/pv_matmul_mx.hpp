@@ -1,0 +1,113 @@
+// Copyright (c) 2026, Minghua Shen.
+
+#ifndef FA950_COMMON_MXFP8_PV_MATMUL_MX_HPP
+#define FA950_COMMON_MXFP8_PV_MATMUL_MX_HPP
+
+// AIC-side PV matmul of the repo-internal MXFP8 path (design doc 10.3).
+//
+// This is a repo-internal block, not the CATLASS block_mmad_fai_pv_mx_tla.hpp:
+// that one hardcodes its cross-core event ids ({7, 8}), unconditionally seeds
+// an all-ones MX scale in a block-private L1 slot, and allocates its own L1.
+// Here the A-side P scale slot is the per-P-buffer L1P area that
+// online_softmax_mx.hpp wrote with the dynamic per-32 E8M0 factors, taken from
+// fa950_mx_plan::L1Plan, and every cross-core flag id comes from the caller.
+//
+//   P  A side  AIV writes L1P directly        -> L1 zN, scale zZ
+//   V  B side  GM RowMajor [kvTile][dvPad]    -> L1 zN, scale nN
+//   O  L0C -> UB RowMajor [qRows][dvPad], SPLIT_M
+//
+// The V GM tensor is RowMajor, so the per-tile offset could be a tla::GetTile
+// coord; it is applied by pre-offsetting the GlobalTensor anyway, to keep the
+// two blocks' contract identical.
+//
+// P never transits GM. The only GM traffic for P is the AIV's UB -> L1P
+// DataCopy and the AIC's L1P -> L0A load.
+
+#include "mxfp8/mx_block_common.hpp"
+
+namespace FaMxBlock {
+
+class BlockPvMatmulMx {
+  public:
+    __aicore__ inline BlockPvMatmulMx(Catlass::Arch::Resource<ArchTag>& resource, const fa950_mx_plan::L1Plan& l1Plan,
+                                      const fa950_mx_plan::UbPlan& ubPlan, uint32_t qRows, uint32_t kvTile,
+                                      uint32_t dvPad)
+        : resource_(resource), l1Plan_(l1Plan), ubPlan_(ubPlan), qRows_(qRows), kvTile_(kvTile), dvPad_(dvPad),
+          kvGroups_(kvTile / FaMx::GROUP_SIZE)
+    {}
+
+    // One KV tile.
+    //
+    // pFlag is the L1P P buffer hand-over and oFlag the O tmp UB hand-over;
+    // both are caller supplied and bidirectional. operator() consumes the L1P
+    // slot but does NOT release it: the caller must call ReleasePBuffer(pFlag)
+    // afterwards, which is what lets a debug readback of the consumed P scale
+    // tile run before the AIV is allowed to overwrite it.
+    __aicore__ inline void operator()(AscendC::GlobalTensor<ElementData> vGm,
+                                      AscendC::GlobalTensor<ElementScale> vScaleGm, Catlass::Arch::FlagID pFlag,
+                                      Catlass::Arch::FlagID oFlag)
+    {
+        // V data: GM RowMajor (kv, dvPad) -> L1 zN. dvPad is the native padded
+        // head dim, so the kernel never reads an unpadded Dv stride.
+        CopyGmToL1RowZn{}(RtL1(resource_.l1Buf.template GetBufferByByte<ElementData>(l1Plan_.vData),
+                               tla::MakeLayout<ElementData, TagZn>(kvTile_, dvPad_)),
+                          RtGm(vGm, tla::MakeLayout<ElementData, TagRow>(kvTile_, dvPad_)));
+        // V scale: B side, GM RowMajor (kvGroups, dvPad) -> L1 nN. The GM
+        // element order is the native [groupPairs][dvPad][2].
+        CopyGmToL1ScaleBRow{}(RtL1(resource_.l1Buf.template GetBufferByByte<ElementScale>(l1Plan_.vScale),
+                                   FaMx::MakeL1ScaleLayoutB(kvGroups_, dvPad_)),
+                              RtGm(vScaleGm, tla::MakeMxScaleLayout<ElementScale, TagRow, true>(kvGroups_, dvPad_)));
+
+        // Wait for the AIV's P. The waiter pipe is MTE1 because the consumer of
+        // the L1P slot is the L1 -> L0A load.
+        AicWaitCrossCore<PIPE_MTE1>(pFlag);
+
+        auto l0A = RtL0A(resource_.l0ABuf.template GetBufferByByte<ElementDataMx>(0U),
+                         tla::MakeLayout<ElementData, TagZn>(qRows_, kvTile_));
+        auto l0B = RtL0B(resource_.l0BBuf.template GetBufferByByte<ElementDataMx>(0U),
+                         tla::MakeLayout<ElementData, TagNz>(kvTile_, dvPad_));
+        // A side: the L1P P data tile plus the L1P P scale tile from the plan,
+        // both written by online_softmax_mx.hpp. There is no all-ones seeding
+        // anywhere in this block: a P scale that was never written is a bug in
+        // the producer, not something the consumer papers over.
+        CopyL1ToL0A{}(l0A, L1PDataTensor(resource_, l1Plan_, qRows_, kvTile_, 0U),
+                      L1PScaleTensor(resource_, l1Plan_, qRows_, kvTile_, 0U));
+        CopyL1ToL0BFromZn{}(l0B,
+                            RtL1(resource_.l1Buf.template GetBufferByByte<ElementData>(l1Plan_.vData),
+                                 tla::MakeLayout<ElementData, TagZn>(kvTile_, dvPad_)),
+                            RtL1(resource_.l1Buf.template GetBufferByByte<ElementScale>(l1Plan_.vScale),
+                                 FaMx::MakeL1ScaleLayoutB(kvGroups_, dvPad_)));
+        AscendC::PipeBarrier<PIPE_ALL>();
+
+        auto l0C = RtL0C(resource_.l0CBuf.template GetBufferByByte<ElementAcc>(0U), tla::MakeLayoutL0C(qRows_, dvPad_));
+        Mmad{}(l0C, l0A, l0B, qRows_, dvPad_, kvTile_);
+        AscendC::PipeBarrier<PIPE_ALL>();
+
+        // The AIV owns the O tmp UB slice.
+        AicWaitCrossCore<PIPE_FIX>(oFlag);
+        CopyL0CToUbSplitM{}(RtUb(resource_.ubBuf.template GetBufferByByte<ElementAcc>(ubPlan_.oTmp),
+                                 tla::MakeLayout<ElementAcc, TagRow>(qRows_, dvPad_)),
+                            l0C);
+        AicSetCrossCore<PIPE_FIX>(oFlag);
+    }
+
+    // Hand the L1P P slot back to the AIV. The setter pipe is MTE1 because the
+    // last reader of the slot was the L1 -> L0A load.
+    __aicore__ inline void ReleasePBuffer(Catlass::Arch::FlagID pFlag)
+    {
+        AicSetCrossCore<PIPE_MTE1>(pFlag);
+    }
+
+  private:
+    Catlass::Arch::Resource<ArchTag>& resource_;
+    fa950_mx_plan::L1Plan l1Plan_;
+    fa950_mx_plan::UbPlan ubPlan_;
+    uint32_t qRows_;
+    uint32_t kvTile_;
+    uint32_t dvPad_;
+    uint32_t kvGroups_;
+};
+
+} // namespace FaMxBlock
+
+#endif // FA950_COMMON_MXFP8_PV_MATMUL_MX_HPP

@@ -16,6 +16,10 @@
 #include "fwd_resource_plan.h"
 #include "fwd_tiling_policy.h"
 #include "fused_task.h"
+// Tri-state quantization mode. Native MXFP8 stores FP8 data but follows the
+// non-tensorwise schedule, so no predicate here may test `quantMode == 1`
+// ("is FP8?") - they must test "is tensorwise FP8?".
+#include "../common/quant_mode.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -30,6 +34,13 @@ constexpr uint32_t MAX_FD_CANDIDATES = 1024;
 constexpr uint64_t FD_WORKSPACE_ALIGNMENT = 512;
 constexpr uint32_t SIZE_OF_16BIT = 2;
 constexpr uint32_t SIZE_OF_32BIT = 4;
+
+// The only implemented FP8 schedule. MX (wire value 2) and the unquantized
+// path both take the "non-tensorwise" branches below.
+inline bool IsTensorwiseMode(uint32_t wire)
+{
+    return fa_quant::IsTensorwiseFp8(fa_quant::FromWire(wire));
+}
 
 struct FdBaseTask {
     uint32_t kvTiles;
@@ -99,7 +110,7 @@ bool FillFdCombineCoreSchedules(FAInferStaticTilingData& tiling)
     uint64_t totalLoad = 0U;
     for (uint32_t task = 0U; task < tiling.fdCombineTaskNum; ++task) {
         const uint32_t rows = tiling.fdCombineTaskInfo[task].rowNum;
-        const uint32_t sourceSplit = std::min(rows, static_cast<uint32_t>(AlignUp(rows, tiling.quantMode == 1 ? 32U : 8U)) / FD_SOURCE_SUB_BLOCK_NUM);
+        const uint32_t sourceSplit = std::min(rows, static_cast<uint32_t>(AlignUp(rows, IsTensorwiseMode(tiling.quantMode) ? 32U : 8U)) / FD_SOURCE_SUB_BLOCK_NUM);
         const uint32_t sourceRows[FD_SOURCE_SUB_BLOCK_NUM] = {sourceSplit, rows - sourceSplit};
         for (uint32_t sub = 0U; sub < FD_SOURCE_SUB_BLOCK_NUM; ++sub) {
             if (sourceRows[sub] != 0U) {
@@ -207,7 +218,7 @@ void ResetFdSchedules(FAInferStaticTilingData* tilingData)
 void FinalizeFdWorkspace(FAInferStaticTilingData* tilingData, uint32_t maxFdRows, uint32_t embeddingSizeV)
 {
     tilingData->fdRowCapacity = static_cast<uint32_t>(AlignUp(maxFdRows, 8));
-    tilingData->fdLseSubStride = tilingData->quantMode == 1
+    tilingData->fdLseSubStride = IsTensorwiseMode(tilingData->quantMode)
                                      ? static_cast<uint32_t>(AlignUp(tilingData->fdRowCapacity, 32U) / 2U)
                                      : static_cast<uint32_t>(AlignUp((tilingData->fdRowCapacity + 1U) / 2U, 8U));
     // The FD pipeline keeps QK/softmax/PV/rescale buffers on chip.
@@ -343,7 +354,7 @@ __attribute__((noinline)) void FillFlashDecodeTiling(FAInferStaticTilingData* ti
     const uint32_t combineCapacity = coreCount == 0 ? 0 : MAX_FD_COMBINE_TASKS;
     tilingData->fdPartialCapacity = coreCount == 0 ? 0 : MAX_FD_PARTIAL_NUM;
 
-    if (metadataArgs->numSplits == 0U && metadataArgs->quantMode != 1U && metadataArgs->maskType != 2U &&
+    if (metadataArgs->numSplits == 0U && !IsTensorwiseMode(metadataArgs->quantMode) && metadataArgs->maskType != 2U &&
         FillTailSplitTiling(tilingData, metadataArgs, cuSeqlensQ, seqlensQ, seqlensK)) {
         return;
     }
@@ -352,7 +363,7 @@ __attribute__((noinline)) void FillFlashDecodeTiling(FAInferStaticTilingData* ti
     uint32_t baseTaskCount = 0;
     const uint32_t groupSize = metadataArgs->numHeadsK == 0 ? 1 : metadataArgs->numHeads / metadataArgs->numHeadsK;
     const uint32_t qBaseTile = tilingData->qBaseTile;
-    const bool quantized = metadataArgs->quantMode == 1U;
+    const bool quantized = IsTensorwiseMode(metadataArgs->quantMode);
     // FP8 with a wide V keeps the reduced head tile of the quant task grid.
     const uint32_t fdRowCap = quantized && metadataArgs->embeddingSizeV > 128U ? 64U : qBaseTile;
 
@@ -591,16 +602,16 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void* args)
                                                            metadataArgs->windowSizeRight);
         fullQ128Tasks += uint64_t(active / 128U) * metadataArgs->numHeads;
     }
-    tilingData->qBaseTile = metadataArgs->quantMode == 1 ? 128U :
+    tilingData->qBaseTile = IsTensorwiseMode(metadataArgs->quantMode) ? 128U :
         fa950_plan::SelectQueryTile(metadataArgs->embeddingSize, metadataArgs->embeddingSizeV,
             metadataArgs->maxQSeqlen, fullQ128Tasks, metadataArgs->blockDim, metadataArgs->maskType == 2,
             metadataArgs->windowSizeLeft, metadataArgs->windowSizeRight);
 
     tilingData->quantMode = metadataArgs->quantMode;
-    tilingData->kvBaseTile = metadataArgs->quantMode == 1 ? 256U : fa950_task::KV_TILE;
+    tilingData->kvBaseTile = IsTensorwiseMode(metadataArgs->quantMode) ? 256U : fa950_task::KV_TILE;
     tilingData->qkL1TileM = 128;
     const auto qkLayout = fa950_task::MakeQkL1Layout(metadataArgs->embeddingSize, metadataArgs->embeddingSizeV,
-                                                     tilingData->kvBaseTile, metadataArgs->quantMode == 1U);
+                                                     tilingData->kvBaseTile, IsTensorwiseMode(metadataArgs->quantMode));
     tilingData->qkL1TileN = qkLayout.kRows;
     tilingData->qkL1TileKLeft = (metadataArgs->embeddingSize + 15) / 16 * 16;
     tilingData->qkL1TileKRight = qkLayout.kDepth;
@@ -628,7 +639,7 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void* args)
     uint32_t firstBatchTaskNum = 0;
     const uint32_t groupSize = metadataArgs->numHeadsK == 0 ? 1 : metadataArgs->numHeads / metadataArgs->numHeadsK;
     // The D512 positional pipeline has no segmented multi-KV-head delivery.
-    const uint32_t maxBudget = metadataArgs->quantMode == 0U &&
+    const uint32_t maxBudget = !IsTensorwiseMode(metadataArgs->quantMode) &&
         !fa950_plan::IsD512(metadataArgs->embeddingSize, metadataArgs->embeddingSizeV) ?
         fa950_task::HeadGroupBudget(metadataArgs->batch, metadataArgs->numHeadsK, metadataArgs->blockDim) : 0U;
     bool multipleKvTiles = false;
@@ -668,8 +679,8 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void* args)
                                                     tilingData->qBaseTile, budget);
         hasCrossHeadTasks |= taskShape.headsPerTailTask > groupSize;
         const uint32_t quantHeadTile = GetQNBlockTile(qSeqlen, groupSize,
-            metadataArgs->quantMode == 1U && metadataArgs->embeddingSizeV > 128U ? 64U : tilingData->qBaseTile);
-        const uint32_t batchTasks = metadataArgs->quantMode == 1U
+            IsTensorwiseMode(metadataArgs->quantMode) && metadataArgs->embeddingSizeV > 128U ? 64U : tilingData->qBaseTile);
+        const uint32_t batchTasks = IsTensorwiseMode(metadataArgs->quantMode)
             ? CeilDiv(qSeqlen, tilingData->qBaseTile) * metadataArgs->numHeadsK * CeilDiv(groupSize, quantHeadTile)
             : taskShape.totalTasks;
         if (batchIndex == 0) {

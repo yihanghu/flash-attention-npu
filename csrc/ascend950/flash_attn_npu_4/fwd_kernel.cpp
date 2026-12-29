@@ -1120,7 +1120,7 @@ class FAIKernel950 {
                 AscendC::PipeBarrier<PIPE_ALL>();
                 AscendC::SyncAll<false>();
 #ifdef __DAV_VEC__
-                FlashDecodeCombine950<ElementO, LseMode, 0, !packedQ> combine(resource);
+                FlashDecodeCombine950<ElementO, LseMode, fa_quant::QuantKind::None, !packedQ> combine(resource);
                 combine(params);
 #endif
             }
@@ -1389,8 +1389,11 @@ __aicore__ inline void RunFAInfer(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR mask,
     // rescale O
     using DispatchPolicyRescaleO = Epilogue::EpilogueFARescaleO;
     using TileCopyRescaleO = Epilogue::Tile::TileCopyRescaleO<ArchTag, ElementO, LayoutO, LayoutOTmp>;
-    using EpilogueRescaleO = Epilogue::Block::BlockEpilogue<DispatchPolicyRescaleO, ElementO, ElementOTmp, ElementS,
-                                                            ElementV, TileCopyRescaleO, Arch::PositionL0C>;
+    using EpilogueRescaleO =
+        Epilogue::Block::BlockEpilogue<DispatchPolicyRescaleO, ElementO, ElementOTmp, ElementS, ElementV,
+                                       TileCopyRescaleO, Arch::PositionL0C,
+                                       // Unquantized kernel: ElementKV is FP16/BF16 and the mode is None.
+                                       fa_quant::QuantKindTag<fa_quant::QuantKind::None>>;
 
     using Kernel = FAIKernel950<BlockMmadQK, EpilogueOnlineSoftmax, BlockMmadPV, EpilogueRescaleO, qFormat, kvFormat,
                                 kvcacheType, kvcacheShape, maskCategory, cacheLayout, false, LseMode>;
@@ -1454,8 +1457,11 @@ __aicore__ inline void RunFAInferDn(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR mas
     // rescale O
     using DispatchPolicyRescaleO = Epilogue::EpilogueFARescaleO;
     using TileCopyRescaleO = Epilogue::Tile::TileCopyRescaleO<ArchTag, ElementO, LayoutO, LayoutOTmp>;
-    using EpilogueRescaleO = Epilogue::Block::BlockEpilogue<DispatchPolicyRescaleO, ElementO, ElementOTmp, ElementS,
-                                                            ElementV, TileCopyRescaleO, Arch::PositionL0C>;
+    using EpilogueRescaleO =
+        Epilogue::Block::BlockEpilogue<DispatchPolicyRescaleO, ElementO, ElementOTmp, ElementS, ElementV,
+                                       TileCopyRescaleO, Arch::PositionL0C,
+                                       // Unquantized kernel: ElementKV is FP16/BF16 and the mode is None.
+                                       fa_quant::QuantKindTag<fa_quant::QuantKind::None>>;
 
     using Kernel = FAIKernel950<BlockMmadQK, EpilogueOnlineSoftmax, BlockMmadPV, EpilogueRescaleO, qFormat, kvFormat,
                                 kvcacheType, kvcacheShape, maskCategory, cacheLayout, true, LseMode>;

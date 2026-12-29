@@ -16,11 +16,83 @@ from .golden import cached_golden
 SCALE_NAMES = ("q_descale", "k_descale", "v_descale")
 
 
-def quantize_group32(values, axis=-1):
+def _e4m3_positive_grid():
+    """Sorted positive E4M3FN magnitudes, zero included.
+
+    Subnormals are ``2**-9 * k`` for k = 1..7 and normals ``2**e * (1 + m / 8)``
+    for e in -6..8 and m in 0..7, capped at the largest finite value 448.
+    """
+    values = {0.0}
+    for mantissa in range(1, 8):
+        values.add(2.0**-9 * mantissa)
+    for exponent in range(-6, 9):
+        for mantissa in range(8):
+            value = 2.0**exponent * (1 + mantissa / 8)
+            if value <= 448.0:
+                values.add(value)
+    return torch.tensor(sorted(values), dtype=torch.float64)
+
+
+_E4M3_GRID = _e4m3_positive_grid()
+# RNE tie points between neighbouring representable magnitudes, and the distance
+# a value moves when it rounds to the other neighbour.
+_E4M3_TIES = (_E4M3_GRID[1:] + _E4M3_GRID[:-1]) / 2
+_E4M3_STEPS = _E4M3_GRID[1:] - _E4M3_GRID[:-1]
+
+
+def fp8_rounding_ambiguity(x, boundary_rel=1e-6):
+    """Per-element E4M3FN round-to-nearest-even boundary ambiguity of ``x``.
+
+    ``x`` is the already scaled value the FP8 narrowing consumes. An input that
+    sits within ``boundary_rel`` (relative to the tie point) of a rounding
+    boundary may legitimately round to either neighbour, because the device
+    computes its own FP32 probabilities and may differ from this oracle in the
+    last bits. The returned tensor holds the distance between the two
+    neighbouring representable magnitudes for such an element and 0 otherwise,
+    so it is a property of the data, never a blanket tolerance.
+
+    ``boundary_rel = 1e-6`` is about 8 FP32 ulps (2**-23 = 1.19e-7), which
+    covers a different cube accumulation order plus a one-ulp ``exp``.
+    """
+    values = x.detach().cpu().double().abs().reshape(-1)
+    position = torch.searchsorted(_E4M3_TIES, values)
+    low = (position - 1).clamp(min=0)
+    high = position.clamp(max=_E4M3_TIES.numel() - 1)
+    distance_low = (values - _E4M3_TIES[low]).abs()
+    distance_high = (values - _E4M3_TIES[high]).abs()
+    use_low = distance_low <= distance_high
+    nearest = torch.where(use_low, low, high)
+    distance = torch.where(use_low, distance_low, distance_high)
+    tie = _E4M3_TIES[nearest]
+    step = _E4M3_STEPS[nearest]
+    flagged = distance <= boundary_rel * tie
+    return torch.where(flagged, step, torch.zeros_like(step)).reshape(x.shape)
+
+
+def quantize_group32(
+    values,
+    axis=-1,
+    *,
+    flush_denormal_amax=False,
+    return_ambiguity=False,
+    boundary_rel=1e-6,
+):
     """Return E4M3FN values and one E8M0 byte per last-axis group32.
 
     Values retain their original shape; scales have the moved-axis shape with
     the last extent replaced by ceil(length / 32). Input must be finite.
+
+    ``flush_denormal_amax`` models the device AIV ``ReduceMax``, which flushes
+    FP32 denormals to zero: a group whose largest magnitude is denormal then
+    measures amax == 0 and gets exponent 0 (byte 127) instead of the clamped
+    -127 (byte 0). Both bytes are numerically inert, because the FP8 data of
+    such a group rounds to zero either way; only the byte differs. Pass it only
+    for the device-side P quantization, never for the host Q/K/V quantizer,
+    which has no device reduction in its path.
+
+    ``return_ambiguity`` additionally returns, per element and in the decoded
+    (already multiplied) domain, ``fp8_rounding_ambiguity`` of the value fed to
+    the FP8 narrowing.
     """
     values = values.detach().cpu().float().movedim(axis, -1)
     if not torch.isfinite(values).all():
@@ -31,13 +103,22 @@ def quantize_group32(values, axis=-1):
     padded[..., :length] = values
     grouped = padded.reshape(*values.shape[:-1], groups, 32)
     amax = grouped.abs().amax(-1)
+    if flush_denormal_amax:
+        tiny = torch.finfo(torch.float32).tiny
+        amax = torch.where(amax < tiny, torch.zeros_like(amax), amax)
     # float64 avoids underflow in amax/448 and erroneous log2 threshold rounding.
     exponent = torch.ceil(torch.log2(amax.double() / 448.0)).clamp(-127, 127)
     exponent = torch.where(amax == 0, 0, exponent).to(torch.int32)
     multiplier = torch.ldexp(torch.ones_like(amax, dtype=torch.float64), exponent)
     rounded = (grouped.double() / multiplier[..., None]).clamp(-448, 448).float()
     encoded = rounded.to(torch.float8_e4m3fn).reshape(*values.shape[:-1], groups * 32)
-    return encoded[..., :length].movedim(-1, axis).contiguous(), (exponent + 127).byte()
+    encoded = encoded[..., :length].movedim(-1, axis).contiguous()
+    scale = (exponent + 127).byte()
+    if not return_ambiguity:
+        return encoded, scale
+    delta = fp8_rounding_ambiguity(rounded, boundary_rel) * multiplier[..., None]
+    delta = delta.reshape(*values.shape[:-1], groups * 32)[..., :length]
+    return encoded, scale, delta.movedim(-1, axis).contiguous()
 
 
 def decode_scale(scale):
@@ -243,6 +324,8 @@ def _reference(
     quantize_p=True,
     query_rows=None,
     normalize_quantized=False,
+    q_tile=128,
+    kv_tile=128,
 ):
     """CPU online golden; sparse lists use the existing partial-then-full order.
 
@@ -250,6 +333,10 @@ def _reference(
     Unchecked rows remain NaN, allowing large benchmark cases to sample rows.
     normalize_quantized also accumulates the decoded P8 row sum for output
     normalization. LSE stays an independent, unquantized score reference.
+
+    ``q_tile`` / ``kv_tile`` are the online-softmax block shapes. They default to
+    the 128-wide production shape, so every existing caller is unaffected; the
+    M2-0 gate kernel walks 256-wide KV tiles and passes ``kv_tile=256``.
     """
     original_q = case["qkv"][0]
     original_v = case["qkv"][2]
@@ -280,8 +367,8 @@ def _reference(
             koff if case["qkv"][1].ndim == 3 else 0,
         )
         selected = list(range(qn)) if query_rows is None else list(query_rows[b])
-        for qb in sorted({row // 128 for row in selected}):
-            rows = torch.tensor([row for row in selected if row // 128 == qb], dtype=torch.long)
+        for qb in sorted({row // q_tile for row in selected}):
+            rows = torch.tensor([row for row in selected if row // q_tile == qb], dtype=torch.long)
             for h in range(hq):
                 kvh = h // (hq // kh)
                 m = torch.full((len(rows),), -torch.inf)
@@ -290,7 +377,7 @@ def _reference(
                 accum = torch.zeros((len(rows), v.shape[-1]))
                 blocks = [
                     (kb, mask_mod is None and not causal and window_size == (None, None))
-                    for kb in range((kn + 127) // 128)
+                    for kb in range((kn + kv_tile - 1) // kv_tile)
                 ]
                 if sparse is not None:
                     blocks = []
@@ -305,7 +392,7 @@ def _reference(
                             (int(kb), full) for kb in indices[bi, hi, qb, : int(counts[bi, hi, qb])]
                         ]
                 for kb, full in blocks:
-                    start, end = kb * 128, min(kn, (kb + 1) * 128)
+                    start, end = kb * kv_tile, min(kn, (kb + 1) * kv_tile)
                     keys = torch.arange(start, end)
                     scores = (q[rows, h] @ k[start:end, kvh].T) * scale
                     if softcap:
@@ -389,6 +476,177 @@ def check_quantized_lse(actual, expected):
     """Compare the FP32 log-sum-exp independently of P quantization."""
     torch.testing.assert_close(
         actual.float(), expected.float(), atol=2e-5, rtol=2e-6, equal_nan=False
+    )
+
+
+# ─── M2-0 gate kernel oracle (design doc 10.3) ──────────────────────────────
+#
+# Independent of the device implementation: the group exponent is selected in
+# float64 from the FP32 probabilities and the FP8 narrowing goes through
+# PyTorch's CPU RNE conversion, exactly like quantize_group32 above. Nothing
+# here imports a production quantizer, layout adapter or kernel helper.
+
+GATE_MASK_VALUE = -3.0e38
+# The gate kernel's initial running row max (FaMx::kRowMaxInit). It is far below
+# any live score and far above GATE_MASK_VALUE, so a row that never sees a live
+# KV column keeps p == 0 and a row that becomes live later rescales by exactly 0.
+GATE_ROW_MAX_INIT = -1.0e30
+
+
+def l1_scale_offset_a(row, group, groups):
+    """Byte offset of (row, group) inside an A-side L1 zZ scale tile.
+
+    Same formula as ``FaMx::L1ScaleOffsetA`` in mx_layout.hpp, restated here so
+    the oracle does not depend on a production header.
+    """
+    return (
+        (row % 16) * 2
+        + (group % 2)
+        + (row // 16) * (((groups + 1) // 2) * 2) * 16
+        + (group // 2) * 32
+    )
+
+
+def pack_l1_scale_a(values):
+    """Scatter a dense [rows, groups] E8M0 tile into L1 zZ byte order."""
+    rows, groups = values.shape
+    total = rows * groups
+    tile = torch.zeros(total, dtype=torch.uint8)
+    seen = torch.zeros(total, dtype=torch.bool)
+    for row in range(rows):
+        for group in range(groups):
+            offset = l1_scale_offset_a(row, group, groups)
+            if not (0 <= offset < total) or seen[offset]:
+                raise AssertionError(f"zZ scale tile is not injective at row={row} group={group}")
+            seen[offset] = True
+            tile[offset] = values[row, group]
+    if not bool(seen.all()):
+        raise AssertionError("zZ scale tile must be dense when both axes are block aligned")
+    return tile
+
+
+def gate_reference(
+    q,
+    q_scale,
+    k,
+    k_scale,
+    v,
+    v_scale,
+    mask,
+    *,
+    softmax_scale,
+    softcap=0.0,
+    sq,
+    skv,
+    dqk,
+    dv,
+    q_rows=128,
+    kv_tile=256,
+    scores_in_float64=False,
+    boundary_rel=1e-6,
+):
+    """CPU golden of the M2-0 gate kernel, including the per-tile L1P P scale.
+
+    Inputs are the already padded operands the kernel walks:
+
+      q       [q_rows, dqkPad]              fp8 bits (uint8)
+      q_scale [q_rows, RoundUp(kGroups,2)]  E8M0
+      k       [kvTiles * kv_tile, dqkPad]   fp8 bits
+      k_scale [kvTiles * kv_tile, RoundUp(kGroups,2)] E8M0
+      v       [kvTiles * kv_tile, dvPad]    fp8 bits
+      v_scale [kvTiles * kv_tile // 64, dvPad, 2]     E8M0
+      mask    [kvTiles, q_rows, kv_tile]    fp32, 0 keep / GATE_MASK_VALUE masked
+
+    Returns the FP32 output / LSE over the padded tile plus, per KV tile, the
+    expected P-scale bytes both densely and in L1 zZ order.
+
+    ``scores_in_float64`` accumulates the QK products in float64 and rounds once
+    instead of using the FP32 BLAS order. The device cube accumulates in FP32 in
+    its own order, so both are equally valid references and their difference is
+    the score-ordering envelope of the oracle itself.
+
+    ``boundary_rel`` selects the FP8 rounding-boundary ambiguity accumulated into
+    ``out_ambiguity`` (see :func:`fp8_rounding_ambiguity`).
+    """
+    assert q.shape[0] == q_rows, "the gate kernel pads Q to q_rows"
+    dqk_pad = q.shape[1]
+    kv_rows = k.shape[0]
+    dv_pad = v.shape[1]
+    assert kv_rows % kv_tile == 0, "the gate kernel only walks full KV tiles"
+    assert dqk_pad % 64 == 0, "the MX K axis is 64-aligned"
+    kv_tiles = kv_rows // kv_tile
+    kv_groups = kv_tile // 32
+    assert mask.shape == (kv_tiles, q_rows, kv_tile), mask.shape
+    assert 1 <= sq <= q_rows and 1 <= skv <= kv_rows
+    assert 1 <= dqk <= dqk_pad and 1 <= dv <= dv_pad
+
+    def decode_rows(data, scale):
+        values = data.view(torch.float8_e4m3fn).float()
+        factors = decode_scale(scale).repeat_interleave(32, -1)[:, : data.shape[1]]
+        return values * factors
+
+    qv = decode_rows(q, q_scale)
+    kv_all = decode_rows(k, k_scale)
+    row_pair = torch.arange(kv_rows) // 64
+    row_sub = (torch.arange(kv_rows) // 32) % 2
+    vv_all = v.view(torch.float8_e4m3fn).float() * decode_scale(v_scale)[row_pair, :, row_sub]
+
+    # The device's order: scale -> softcap -> additive mask, then rowmax.
+    running_max = torch.full((q_rows,), GATE_ROW_MAX_INIT, dtype=torch.float32)
+    denominator = torch.zeros(q_rows, dtype=torch.float32)
+    accum = torch.zeros((q_rows, dv_pad), dtype=torch.float32)
+    ambiguity = torch.zeros((q_rows, dv_pad), dtype=torch.float64)
+    dense_scales, packed_scales, amaxes, probabilities_all = [], [], [], []
+
+    for tile in range(kv_tiles):
+        lo, hi = tile * kv_tile, (tile + 1) * kv_tile
+        if scores_in_float64:
+            scores = ((qv.double() @ kv_all[lo:hi].double().T) * softmax_scale).float()
+        else:
+            scores = (qv @ kv_all[lo:hi].T) * softmax_scale
+        if softcap:
+            scores = softcap * torch.tanh(scores / softcap)
+        scores = scores + mask[tile]
+
+        tile_max = scores.amax(-1)
+        updated = torch.maximum(running_max, tile_max)
+        alpha = torch.exp(running_max - updated)
+        probabilities = torch.exp(scores - updated[:, None])
+        denominator = alpha * denominator + probabilities.sum(-1)
+
+        encoded, p_scale, p_delta = quantize_group32(
+            probabilities,
+            flush_denormal_amax=True,
+            return_ambiguity=True,
+            boundary_rel=boundary_rel,
+        )
+        decoded = encoded.float() * decode_scale(p_scale).repeat_interleave(32, -1)
+        accum = alpha[:, None] * accum + decoded @ vv_all[lo:hi]
+        # The reference's own uncertainty, accumulated exactly like the output.
+        ambiguity = alpha[:, None] * ambiguity + p_delta @ vv_all[lo:hi].abs().double()
+        running_max = updated
+
+        dense_scales.append(p_scale)
+        packed_scales.append(pack_l1_scale_a(p_scale))
+        amaxes.append(probabilities.abs().reshape(q_rows, kv_groups, 32).amax(-1))
+        probabilities_all.append(probabilities)
+
+    # safeL = max(l, 1): a row that never saw a live column divides by 1 and
+    # keeps out = 0. A live row always has l >= 1, because the tile holding the
+    # global row max contributes exp(0) = 1 and no later tile rescales it.
+    safe_denominator = torch.clamp(denominator, min=1.0)
+    out = accum / safe_denominator[:, None]
+    lse = torch.where(denominator > 0, running_max + torch.log(safe_denominator), -torch.inf)
+    return dict(
+        out=out,
+        lse=lse,
+        denominator=denominator,
+        running_max=running_max,
+        p_scale_dense=torch.stack(dense_scales),
+        p_scale_l1=torch.stack(packed_scales),
+        p_amax=torch.stack(amaxes),
+        p_prob=torch.stack(probabilities_all),
+        out_ambiguity=ambiguity / safe_denominator.double()[:, None],
     )
 
 

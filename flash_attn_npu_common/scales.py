@@ -32,11 +32,13 @@ __all__ = [
     "MX_GROUP_SIZE",
     "MX_PAIR",
     "MX_BLOCK_SIZE",
+    "MX_V_COLUMN_ALIGN",
     "E8M0_ONE",
     "LAYOUTS",
     "is_mx_scale_dtype",
     "scale_groups",
     "scale_pairs",
+    "dv_pad",
     "require_fp8_qkv",
     "require_inference_only",
     "require_mx_scale_tensors",
@@ -100,6 +102,14 @@ MX_PAIR = 2
 #: Head-dim (Q/K) and key (V) block size implied by ``MX_GROUP_SIZE * MX_PAIR``.
 MX_BLOCK_SIZE = MX_GROUP_SIZE * MX_PAIR
 
+#: Native V column alignment (design doc 3.2 / 10.2). The kernel reads the V
+#: scale with ``MakeMxScaleLayout<e8m0, RowMajor, true>``, whose group-pair row
+#: is ``2 * DvPad`` bytes and must stay 32 B aligned with a 16-column scale
+#: fractal, so the native V extent is ``DvPad = RoundUp(Dv, 16)``, matching the
+#: production ``pvL1TileN = RoundUp(Dv, 16)``. Only the native contract uses it:
+#: the public ``BlockScales`` V scale stays ``[..., Dv, 2]``.
+MX_V_COLUMN_ALIGN = 16
+
 #: E8M0 byte that encodes ``2 ** 0``. Padding groups and columns use it so that
 #: zero-padded data dequantizes to zero.
 E8M0_ONE = 127
@@ -127,6 +137,18 @@ def scale_pairs(length):
     if not isinstance(length, int) or length < 0:
         raise ValueError("length must be a nonnegative integer")
     return -(-length // MX_BLOCK_SIZE)
+
+
+def dv_pad(head_dim_v):
+    """Native V column count ``DvPad = RoundUp(Dv, 16)`` (design doc 10.2).
+
+    ``head_dim_v`` is the public V head dim; the returned value is the column
+    extent of the native V data and of the native V scale. An already 16-aligned
+    ``head_dim_v`` is returned unchanged, which is the zero-copy case.
+    """
+    if not isinstance(head_dim_v, int) or head_dim_v <= 0:
+        raise ValueError("head_dim_v must be a positive integer")
+    return -(-head_dim_v // MX_V_COLUMN_ALIGN) * MX_V_COLUMN_ALIGN
 
 
 # --- validation ---------------------------------------------------------------
@@ -335,13 +357,22 @@ def to_native_scale(scale, *, layout, role):
     return scale.permute(0, 2, 1, *range(3, scale.dim())).contiguous()
 
 
-def to_native_block_scales(scales, *, layout):
-    """Return ``(q, k, v)`` scale tensors in the native head-major layout."""
+def to_native_block_scales(scales, *, layout, v_head_dim=None):
+    """Return ``(q, k, v)`` scale tensors in the native head-major layout.
+
+    ``v_head_dim`` is the public (unpadded) V head dim. When it is given, the V
+    scale is additionally padded on its column axis to the native ``DvPad =
+    RoundUp(Dv, 16)`` with E8M0 ``1.0``, so the result is exactly what the
+    kernel reads; an already 16-aligned ``v_head_dim`` keeps the zero-copy path.
+    """
     require_mx_scale_tensors(scales)
-    return tuple(
+    q, k, v = (
         to_native_scale(scale, layout=layout, role=role)
         for role, scale in zip(("q", "k", "v"), scales)
     )
+    if v_head_dim is not None:
+        v = pad_v_scale_columns(v, head_dim_v=v_head_dim)
+    return q, k, v
 
 
 # --- padding for head dims that are not 64-aligned -----------------------------
@@ -395,12 +426,17 @@ def pad_v_scale_groups(scale, *, seqlen, fill=E8M0_ONE):
     return result
 
 
-def pad_v_scale_columns(scale, *, head_dim_v, align=MX_BLOCK_SIZE, fill=E8M0_ONE):
-    """Pad the ``Dv`` axis of a V scale up to ``align`` with ``fill``.
+def pad_v_scale_columns(scale, *, head_dim_v, align=MX_V_COLUMN_ALIGN, fill=E8M0_ONE):
+    """Pad the ``Dv`` axis of a V scale to the native ``DvPad`` with ``fill``.
 
-    The kernel zero-pads ``V`` along ``Dv`` to a 64-element boundary, so the
-    matching scale columns must exist and encode ``1.0``. The input is returned
-    unchanged when ``head_dim_v`` is already aligned.
+    The kernel zero-pads ``V`` along ``Dv`` to ``DvPad = RoundUp(Dv, 16)``
+    columns and reads the V scale with a ``2 * DvPad``-byte group-pair row, so
+    the matching scale columns must exist and encode ``1.0`` (E8M0 ``127``); a
+    scale that still had the public ``Dv`` extent would be read with an
+    unaligned ``2 * Dv`` stride (design doc 10.2). ``align`` exists so M2 can
+    raise the native alignment if hardware or blocking requires it without
+    touching the public contract. The input itself is returned (zero copy) when
+    ``head_dim_v`` is already aligned.
     """
     if not isinstance(scale, torch.Tensor):
         raise TypeError("MXFP8 dequant scales must be tensors")

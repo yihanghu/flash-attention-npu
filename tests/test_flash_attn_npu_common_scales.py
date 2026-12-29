@@ -282,12 +282,121 @@ def test_padding_helpers_fill_e8m0_one():
     padded_v = scales.pad_v_scale_groups(vs, seqlen=23)
     assert padded_v[0, 0, 0, 0, 1].item() == 127
     padded_v = scales.pad_v_scale_columns(padded_v, head_dim_v=59)
-    assert tuple(padded_v.shape) == (2, 1, 2, 64, 2)
+    assert tuple(padded_v.shape) == (2, 1, 2, 64, 2)  # DvPad = RoundUp(59, 16)
     assert padded_v[0, 0, 0, -1, 0].item() == 127
 
     aligned_q, _, aligned_v = _dense_scales(*_dense_inputs())
     assert scales.pad_qk_scale_pairs(aligned_q, head_dim=128) is aligned_q
     assert scales.pad_v_scale_columns(aligned_v, head_dim_v=128) is aligned_v
+
+
+@pytest.mark.parametrize(
+    "head_dim_v,expected",
+    [
+        (1, 16),
+        (15, 16),
+        (16, 16),
+        (17, 32),
+        (31, 32),
+        (32, 32),
+        (59, 64),
+        (64, 64),
+        (65, 80),
+        (80, 80),
+        (128, 128),
+        (192, 192),
+        (256, 256),
+        (512, 512),
+    ],
+)
+def test_dv_pad_is_round_up_16(head_dim_v, expected):
+    """Design doc 10.2: the native V extent is ``DvPad = RoundUp(Dv, 16)``."""
+    assert common.MX_V_COLUMN_ALIGN == 16
+    assert scales.dv_pad(head_dim_v) == expected
+
+
+def test_dv_pad_rejects_nonpositive():
+    for bad in (0, -16):
+        with pytest.raises(ValueError, match="positive integer"):
+            scales.dv_pad(bad)
+
+
+def test_pad_v_scale_columns_pads_to_dv_pad():
+    """Public ``[..., Dv, 2]`` -> native ``[..., DvPad, 2]``, real bytes kept."""
+    public = (
+        torch.arange(2 * 3 * 59 * 2, dtype=torch.int64).remainder(251).to(torch.uint8)
+    ).reshape(2, 3, 59, 2)
+    native = scales.pad_v_scale_columns(public, head_dim_v=59)
+    assert tuple(native.shape) == (2, 3, 64, 2)
+    assert native.dtype is torch.uint8 and native.is_contiguous()
+    assert torch.equal(native[..., :59, :], public)
+    assert bool((native[..., 59:, :] == scales.E8M0_ONE).all())
+    # The native form is already aligned, so padding it again is a no-op.
+    assert scales.pad_v_scale_columns(native, head_dim_v=64) is native
+    # The public extent must match, so a double padding cannot slip through.
+    with pytest.raises(ValueError, match="expected head_dim_v=59"):
+        scales.pad_v_scale_columns(native, head_dim_v=59)
+    # Unequal qk/v head dims keep their own padding on each side.
+    assert tuple(
+        scales.pad_v_scale_columns(torch.zeros(1, 65, 2, dtype=torch.uint8), head_dim_v=65).shape
+    ) == (
+        1,
+        80,
+        2,
+    )
+    assert tuple(
+        scales.pad_v_scale_columns(torch.zeros(1, 80, 2, dtype=torch.uint8), head_dim_v=80).shape
+    ) == (
+        1,
+        80,
+        2,
+    )
+
+
+def test_to_native_block_scales_pads_v_to_dv_pad():
+    q, k, v = _dense_inputs(d=80, dv=59, layout="BSND")
+    qs, ks, vs = _dense_scales(q, k, v)
+    native = scales.to_native_block_scales((qs, ks, vs), layout="BSND", v_head_dim=59)
+    # BSND [B, P, Hkv, Dv, 2] -> head-major [B, Hkv, P, DvPad, 2].
+    assert tuple(native[2].shape) == (2, 2, 1, 64, 2)
+    assert torch.equal(native[2][..., :59, :], vs.permute(0, 2, 1, 3, 4))
+    assert bool((native[2][..., 59:, :] == scales.E8M0_ONE).all())
+
+    qb, kb, vb = _dense_inputs(d=80, dv=59, layout="BNSD")
+    bnsd = _dense_scales(qb, kb, vb, layout="BNSD")
+    padded = scales.to_native_block_scales(bnsd, layout="BNSD", v_head_dim=59)
+    assert tuple(padded[2].shape) == (2, 2, 1, 64, 2)
+    assert torch.equal(padded[2][..., :59, :], bnsd[2])
+
+    # BNSD with an aligned Dv stays zero copy, and omitting v_head_dim keeps the
+    # historical behaviour of returning the public extent untouched.
+    aligned_bnsd = _dense_scales(*_dense_inputs(layout="BNSD"))
+    assert (
+        scales.to_native_block_scales(aligned_bnsd, layout="BNSD", v_head_dim=128)[2]
+        is aligned_bnsd[2]
+    )
+    assert scales.to_native_block_scales(aligned_bnsd, layout="BNSD")[2] is aligned_bnsd[2]
+
+
+def test_paged_native_v_scale_uses_dv_pad():
+    """Design doc 3.3.2: the native paged V scale cache is ``[..., DvPad, 2]``."""
+    k_shape, v_shape = mxfp8_utils.expected_paged_native_scale_shapes(
+        2, 4096, 2, 128, 59, layout="BSND"
+    )
+    assert tuple(k_shape) == (2, 4096, 2, 2, 2)
+    assert tuple(v_shape) == (2, 64, 2, 64, 2)
+    k_shape, v_shape = mxfp8_utils.expected_paged_native_scale_shapes(
+        2, 4096, 2, 128, 128, layout="BNSD"
+    )
+    assert tuple(k_shape) == (2, 2, 4096, 2, 2)
+    assert tuple(v_shape) == (2, 2, 64, 128, 2)
+
+    public = torch.zeros(2, 64, 2, 59, 2, dtype=torch.uint8)
+    native = mxfp8_utils.to_native_paged_v_scale(public, v_head_dim=59)
+    assert tuple(native.shape) == (2, 64, 2, 64, 2)
+    assert bool((native[..., 59:, :] == scales.E8M0_ONE).all())
+    aligned = torch.zeros(2, 64, 2, 128, 2, dtype=torch.uint8)
+    assert mxfp8_utils.to_native_paged_v_scale(aligned, v_head_dim=128) is aligned
 
 
 def test_canonicalize_scale_returns_aligned_uint8():

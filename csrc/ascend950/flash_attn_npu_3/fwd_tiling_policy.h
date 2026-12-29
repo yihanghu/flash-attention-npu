@@ -15,6 +15,9 @@
 #include "fused_task.h"
 #include "fwd_resource_plan.h"
 #include "tilingdata.h"
+// Tri-state quantization mode; the tiling ABI field `quantMode` is compared
+// against these wire constants, never against a bare 0 / 1.
+#include "../common/quant_mode.hpp"
 
 namespace fa950_plan {
 // Host/AICPU policy: fully masked query rows do not provide Cube work. With
@@ -211,7 +214,8 @@ inline bool FillFdCombineCoreSchedules(FAInferTilingData& tiling)
     for (uint32_t task = 0U; task < tiling.fdCombineTaskNum; ++task) {
         const uint32_t rows = tiling.fdCombineTaskInfo[task].rowNum;
         const uint32_t sourceSplit = std::min(
-            rows, static_cast<uint32_t>(AlignUp(rows, tiling.quantMode == 1 ? 32U : 8U)) / FD_SOURCE_SUB_BLOCK_NUM);
+            rows, static_cast<uint32_t>(AlignUp(rows, tiling.quantMode == kQuantModeTensorwiseFp8 ? 32U : 8U)) /
+                      FD_SOURCE_SUB_BLOCK_NUM);
         const uint32_t sourceRows[FD_SOURCE_SUB_BLOCK_NUM] = {sourceSplit, rows - sourceSplit};
         for (uint32_t sub = 0U; sub < FD_SOURCE_SUB_BLOCK_NUM; ++sub) {
             if (sourceRows[sub] != 0U) {
@@ -315,7 +319,7 @@ inline void ResetFdSchedules(FAInferTilingData* tilingData)
 inline void FinalizeFdWorkspace(FAInferTilingData* tilingData, uint32_t maxFdRows, uint32_t embeddingSizeV)
 {
     tilingData->fdRowCapacity = static_cast<uint32_t>(AlignUp(maxFdRows, 8));
-    tilingData->fdLseSubStride = tilingData->quantMode == 1
+    tilingData->fdLseSubStride = tilingData->quantMode == kQuantModeTensorwiseFp8
                                      ? static_cast<uint32_t>(AlignUp(tilingData->fdRowCapacity, 32U) / 2U)
                                      : static_cast<uint32_t>(AlignUp((tilingData->fdRowCapacity + 1U) / 2U, 8U));
     // The FD pipeline keeps QK/softmax/PV/rescale buffers on chip.
@@ -497,7 +501,10 @@ inline void Build(FAInferTilingData& tiling, uint32_t cores, uint32_t splits, Qu
             return;
         }
         const auto shape =
-            fa950_task::FdShape(q, tiling.numHeads, tiling.kvHeads, tiling.qBaseTile, tiling.quantMode != 0U);
+            // `quantized` selects the tensorwise FP8 legacy task grid; native MXFP8
+            // keeps the unquantized grid.
+            fa950_task::FdShape(q, tiling.numHeads, tiling.kvHeads, tiling.qBaseTile,
+                                tiling.quantMode == kQuantModeTensorwiseFp8);
         if (shape.totalTasks > MAX_FD_BASE_TASKS - count) {
             return;
         }

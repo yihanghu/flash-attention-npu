@@ -1,0 +1,125 @@
+// Copyright (c) 2026, Minghua Shen.
+
+#ifndef FA950_COMMON_MXFP8_QK_MATMUL_MX_HPP
+#define FA950_COMMON_MXFP8_QK_MATMUL_MX_HPP
+
+// AIC-side QK matmul of the repo-internal MXFP8 path (design doc 10.3).
+//
+// This is a repo-internal block, not the CATLASS block_mmad_fai_qk_mx_tla.hpp:
+// that one hardcodes its cross-core event ids ({9, 10}), unconditionally seeds
+// an all-ones MX scale in a block-private L1 slot, and allocates its own L1.
+// Here every L1 offset comes from fa950_mx_plan::L1Plan, every cross-core flag
+// id comes from the caller, and the P scale of the paired PV block is the
+// AIV-written L1P slot rather than a constant.
+//
+// Operand orientation is NOT transposed. A = Q, B = K, so S lands in UB as
+// [qRows][kvTile] row-major and the SPLIT_M fixpipe hands sub-core 0 rows
+// [0, qRows/2) and sub-core 1 rows [qRows/2, qRows). Production transposes QK
+// (A = K, B = Q) only to get a kv-major [kv][64] S in UB; the gate kernel does
+// not need that and M1 measured this orientation on hardware.
+//
+//   Q  A side  GM RowMajor [qRows][dqkPad]        -> L1 zN, scale zZ
+//   K  B side  GM ColumnMajor (dqkPad, kvTile)    -> L1 nZ, scale nN
+//   S  L0C -> UB RowMajor [qRows][kvTile], SPLIT_M
+//
+// The K GM tensor is ColumnMajor, so the per-tile offset must be applied by
+// pre-offsetting the GlobalTensor: tla::GetTile linearizes with
+// HadamardU32(coord, shape), which is only valid for row-major flattening.
+
+#include "mxfp8/mx_block_common.hpp"
+
+namespace FaMxBlock {
+
+class BlockQkMatmulMx {
+  public:
+    __aicore__ inline BlockQkMatmulMx(Catlass::Arch::Resource<ArchTag>& resource, const fa950_mx_plan::L1Plan& l1Plan,
+                                      const fa950_mx_plan::UbPlan& ubPlan, uint32_t qRows, uint32_t kvTile,
+                                      uint32_t dqkPad)
+        : resource_(resource), l1Plan_(l1Plan), ubPlan_(ubPlan), qRows_(qRows), kvTile_(kvTile), dqkPad_(dqkPad),
+          kGroups_(dqkPad / FaMx::GROUP_SIZE)
+    {}
+
+    // Q is persistent across the KV tile loop, so it is loaded once. The Q data
+    // slot and the Q scale slot both come from the plan.
+    __aicore__ inline void LoadQ(AscendC::GlobalTensor<ElementData> qGm, AscendC::GlobalTensor<ElementScale> qScaleGm)
+    {
+        CopyGmToL1RowZn{}(RtL1(resource_.l1Buf.template GetBufferByByte<ElementData>(l1Plan_.qData),
+                               tla::MakeLayout<ElementData, TagZn>(qRows_, dqkPad_)),
+                          RtGm(qGm, tla::MakeLayout<ElementData, TagRow>(qRows_, dqkPad_)));
+        // A side: GM RowMajor [rows][groups] -> L1 zZ.
+        CopyGmToL1ScaleA{}(RtL1(resource_.l1Buf.template GetBufferByByte<ElementScale>(l1Plan_.qScale),
+                                FaMx::MakeL1ScaleLayoutA(qRows_, kGroups_)),
+                           RtGm(qScaleGm, tla::MakeMxScaleLayout<ElementScale, TagRow, false>(qRows_, kGroups_)));
+        AscendC::PipeBarrier<PIPE_ALL>();
+    }
+
+    // One KV tile. kGm / kScaleGm must already point at this tile.
+    //
+    // sFlag is the S UB hand-over: the AIC waits for the AIV to release the
+    // slice before the fixpipe and sets it again once S is there. The same id
+    // carries both directions, which is why it is both waited on and set here.
+    __aicore__ inline void operator()(AscendC::GlobalTensor<ElementData> kGm,
+                                      AscendC::GlobalTensor<ElementScale> kScaleGm, Catlass::Arch::FlagID sFlag)
+    {
+        // K data: GM ColumnMajor (d, kv) -> L1 nZ.
+        CopyGmToL1ColNz{}(RtL1(resource_.l1Buf.template GetBufferByByte<ElementData>(l1Plan_.kData),
+                               tla::MakeLayout<ElementData, TagNz>(dqkPad_, kvTile_)),
+                          RtGm(kGm, tla::MakeLayout<ElementData, TagCol>(dqkPad_, kvTile_)));
+        // K scale: B side, GM ColumnMajor (groups, kv) -> L1 nN. The GM element
+        // order is the native head-major [kv][groups], so no host adaptation is
+        // needed as long as the group count is even (dqkPad is 64-aligned).
+        CopyGmToL1ScaleBCol{}(RtL1(resource_.l1Buf.template GetBufferByByte<ElementScale>(l1Plan_.kScale),
+                                   FaMx::MakeL1ScaleLayoutB(kGroups_, kvTile_)),
+                              RtGm(kScaleGm, tla::MakeMxScaleLayout<ElementScale, TagCol, true>(kGroups_, kvTile_)));
+        AscendC::PipeBarrier<PIPE_ALL>();
+
+        // L1 -> L0. The A side keeps the zZ scale tile it was loaded with and
+        // the B side keeps the nN one: isMxScaleForzZ / isMxScaleFornN are
+        // rank-only predicates that both accept either tile, so a swapped pair
+        // would compile and silently produce wrong results. The pairing is
+        // therefore spelled out at every call site.
+        auto l0A = RtL0A(resource_.l0ABuf.template GetBufferByByte<ElementDataMx>(0U),
+                         tla::MakeLayout<ElementData, TagZn>(qRows_, dqkPad_));
+        auto l0B = RtL0B(resource_.l0BBuf.template GetBufferByByte<ElementDataMx>(0U),
+                         tla::MakeLayout<ElementData, TagNz>(dqkPad_, kvTile_));
+        CopyL1ToL0A{}(l0A,
+                      RtL1(resource_.l1Buf.template GetBufferByByte<ElementData>(l1Plan_.qData),
+                           tla::MakeLayout<ElementData, TagZn>(qRows_, dqkPad_)),
+                      RtL1(resource_.l1Buf.template GetBufferByByte<ElementScale>(l1Plan_.qScale),
+                           FaMx::MakeL1ScaleLayoutA(qRows_, kGroups_)));
+        CopyL1ToL0BFromNz{}(l0B,
+                            RtL1(resource_.l1Buf.template GetBufferByByte<ElementData>(l1Plan_.kData),
+                                 tla::MakeLayout<ElementData, TagNz>(dqkPad_, kvTile_)),
+                            RtL1(resource_.l1Buf.template GetBufferByByte<ElementScale>(l1Plan_.kScale),
+                                 FaMx::MakeL1ScaleLayoutB(kGroups_, kvTile_)));
+        AscendC::PipeBarrier<PIPE_ALL>();
+
+        auto l0C =
+            RtL0C(resource_.l0CBuf.template GetBufferByByte<ElementAcc>(0U), tla::MakeLayoutL0C(qRows_, kvTile_));
+        Mmad{}(l0C, l0A, l0B, qRows_, kvTile_, dqkPad_);
+        AscendC::PipeBarrier<PIPE_ALL>();
+
+        // The AIV owns the S UB slice: fixpipe only runs once it has released
+        // the previous tile's S. The dst tensor is the FULL tile because
+        // SPLIT_M writes mSize / 2 rows into each sub-core's own UB at the same
+        // logical base address.
+        AicWaitCrossCore<PIPE_FIX>(sFlag);
+        CopyL0CToUbSplitM{}(RtUb(resource_.ubBuf.template GetBufferByByte<ElementAcc>(ubPlan_.s),
+                                 tla::MakeLayout<ElementAcc, TagRow>(qRows_, kvTile_)),
+                            l0C);
+        AicSetCrossCore<PIPE_FIX>(sFlag);
+    }
+
+  private:
+    Catlass::Arch::Resource<ArchTag>& resource_;
+    fa950_mx_plan::L1Plan l1Plan_;
+    fa950_mx_plan::UbPlan ubPlan_;
+    uint32_t qRows_;
+    uint32_t kvTile_;
+    uint32_t dqkPad_;
+    uint32_t kGroups_;
+};
+
+} // namespace FaMxBlock
+
+#endif // FA950_COMMON_MXFP8_QK_MATMUL_MX_HPP

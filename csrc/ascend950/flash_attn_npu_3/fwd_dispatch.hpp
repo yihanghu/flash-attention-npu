@@ -8,6 +8,12 @@
 #include <type_traits>
 #include "acl/acl.h"
 #include "kernel_common.hpp" // Format / CacheMode / PageShape / MaskCategory / CacheLayout
+// Tri-state quantMode values shared by the host entry and the ASC dispatch
+// TUs. The host derives 0 (BF16/FP16) and 1 (tensorwise FP8) from the input
+// dtype and the supplied scale kind; 2 (native MXFP8) is wired through the
+// launch ABI but has no FA3 kernel instance yet, so launch_fwd_dispatch()
+// traps on it instead of falling back to a BF16/FP8 kernel.
+#include "../common/quant_mode.hpp"
 
 struct FwdLaunchArgs {
     bool is_bf16;
@@ -37,6 +43,7 @@ struct FwdLaunchArgs {
     uint32_t num_blocks;
     uint32_t max_num_blocks_per_batch;
     int64_t kv_seqlen_allocated; // allocated KV sequence length (BNSD S, dense BSND S)
+    // Tri-state: kQuantModeNone / kQuantModeTensorwiseFp8 / kQuantModeMxFp8.
     uint32_t quant_mode = 0;
     uint8_t* q_descale_device = nullptr;
     uint8_t* k_descale_device = nullptr;

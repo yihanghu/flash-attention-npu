@@ -12,6 +12,11 @@
 #include "tilingdata.h"
 #include "fwd_resource_plan.h"
 #include "fwd_tiling_policy.h"
+// Tri-state quantization mode. `dataType` below only records the storage dtype
+// of Q/K/V; every behavioural branch (tile shapes, FlashDecode layout, task
+// grid) must consult `quantMode` instead, because native MXFP8 stores FP8 data
+// while following the non-tensorwise schedule.
+#include "../common/quant_mode.hpp"
 
 namespace optiling {
 const uint32_t SIZE_OF_16BIT = 2;
@@ -62,6 +67,9 @@ struct FAInferContext {
     size_t* workspaces{nullptr};
     MaskType maskType = MaskType::MASK_SPEC;
     DataType dataType = DataType::FP16;
+    // Authoritative quantization mode. Never infer the mode from `dataType`:
+    // both FP8 modes store float8_e4m3_t data.
+    fa_quant::QuantKind quantMode = fa_quant::QuantKind::None;
     bool pagedCacheFlag = true;
     bool lseFlag = false;
     bool isTilingSink = false;
@@ -140,7 +148,7 @@ uint32_t FAInferTiling::GetQSBlockTile(int64_t kvSeqlen)
 }
 uint32_t FAInferTiling::GetKSBlockTile(int64_t kvSeqlen)
 {
-    uint32_t kSBlockTile = faInfo_.dataType == DataType::FP8 ? 256U : 128U;
+    uint32_t kSBlockTile = fa_quant::IsTensorwiseFp8(faInfo_.quantMode) ? 256U : 128U;
     return kSBlockTile;
 }
 
@@ -176,8 +184,9 @@ void FAInferTiling::FillBasicTilingData(FAInferTilingData& faTilingData)
     faTilingData.set_windowSizeRight(faInfo_.windowSizeRight);
 
     auto qBaseTile_ = GetQSBlockTile(faInfo_.maxKvSeqlen);
-    const uint32_t quantMode = faInfo_.dataType == DataType::FP8 ? 1U : 0U;
-    auto kvBaseTile_ = quantMode == 1 ? 256U : BASE_KV_SIZE;
+    const uint32_t quantMode = fa_quant::ToWire(faInfo_.quantMode);
+    const bool tensorwiseFp8 = fa_quant::IsTensorwiseFp8(faInfo_.quantMode);
+    auto kvBaseTile_ = tensorwiseFp8 ? 256U : BASE_KV_SIZE;
     faTilingData.quantMode = quantMode;
     auto embeddingSizeAligned16_ = (static_cast<uint32_t>(faInfo_.embeddingSize) + 15U) / 16U * 16U;
     auto embeddingSizeVAligned16_ = (static_cast<uint32_t>(faInfo_.embeddingSizeV) + 15U) / 16U * 16U;
@@ -186,7 +195,7 @@ void FAInferTiling::FillBasicTilingData(FAInferTilingData& faTilingData)
     auto qL1BufNum_ = 1;
     // K矩阵开启2buf，D按128分割，S2按256分割
     auto qkL1TileN_ = 256;
-    auto qkL1TileKRight_ = quantMode == 1 ? 128 : 192;
+    auto qkL1TileKRight_ = tensorwiseFp8 ? 128 : 192;
     auto kL1BufNum_ = 2;
     // V矩阵开启db，D按128分割，kvBaseTile_不分割，指令同样提前于核间同步下发
     // 如果kvBaseTile_进一步增大，考虑关闭db，使得kvBaseTile_不分割
@@ -284,7 +293,7 @@ void FAInferTiling::FillSplitCoreTilingData(FAInferTilingData& faTilingData)
         }
         const auto shape =
             fa950_task::MakeShape(qSeqlen, faInfo_.numHeads, faInfo_.kvHeads, qBaseTile_, faInfo_.batch, blockNum_,
-                                  faInfo_.layout != FwdLayout::TND, faInfo_.dataType == DataType::FP8,
+                                  faInfo_.layout != FwdLayout::TND, fa_quant::IsTensorwiseFp8(faInfo_.quantMode),
                                   faInfo_.maskType != MaskType::NO_MASK, faInfo_.maxKvSeqlen <= BASE_KV_SIZE);
         const uint32_t curTaskNum = shape.totalTasks;
         faTilingData.fusedCrossGroup |= shape.tailRows && shape.tailHeadTile > groupSize;

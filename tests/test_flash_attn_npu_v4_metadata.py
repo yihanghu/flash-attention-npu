@@ -196,7 +196,42 @@ def test_950_scheduler_metadata_matches_signature():
         "seqlen_k_per_split",
         "_arch",
         "qkv_dtype",
+        # M2-0: the tri-state quantization mode. It is appended after the Tri
+        # Dao parameters so every existing positional / keyword call keeps
+        # working; None keeps the dtype-derived default.
+        "quant_mode",
     ]
+
+
+def test_950_scheduler_metadata_quant_mode_tri_state():
+    """quant_mode is tri-state: 0/1 accepted, 2 accepted as non-tensorwise, 3 rejected."""
+    if "Ascend950" not in _device_name:
+        pytest.skip("Ascend950-only quant mode")
+    from flash_attn_npu_4.flash_attn_npu_interface_950 import get_scheduler_metadata
+
+    args = dict(
+        max_seqlen_q=128,
+        max_seqlen_k=512,
+        nheads=4,
+        nheads_kv=4,
+        headdim=128,
+        num_splits=0,
+        seqused_k=_int32_npu([512]),
+    )
+    base = get_scheduler_metadata(**args)
+    tensorwise = get_scheduler_metadata(**args, quant_mode=1)
+    mx = get_scheduler_metadata(**args, quant_mode=2)
+
+    # Native MXFP8 follows the non-tensorwise schedule (design doc 10.4), so its
+    # metadata must be byte-identical to the unquantized one.
+    assert mx.numel() == base.numel()
+    assert torch.equal(mx, base)
+    # Tensorwise FP8 keeps its own schedule, so it must stay distinguishable.
+    assert tensorwise.numel() == base.numel()
+    assert not torch.equal(tensorwise, base)
+
+    with pytest.raises(RuntimeError):
+        get_scheduler_metadata(**args, quant_mode=3)
 
 
 @pytest.mark.skipif(

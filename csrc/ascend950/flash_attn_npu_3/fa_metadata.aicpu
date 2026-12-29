@@ -15,6 +15,10 @@
 #include "tilingdata.h"
 #include "fwd_resource_plan.h"
 #include "fwd_tiling_policy.h"
+// Tri-state quantization mode. Native MXFP8 stores FP8 data but follows the
+// non-tensorwise schedule, so no predicate here may test `quantMode == 1`
+// ("is FP8?") - they must test "is tensorwise FP8?".
+#include "../common/quant_mode.hpp"
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
@@ -22,6 +26,13 @@
 namespace {
 constexpr uint32_t Q_TILE_CEIL = 128;
 constexpr uint32_t BASE_KV_SIZE = 128;
+
+// The only implemented FP8 schedule. MX (wire value 2) and the unquantized
+// path both take the "non-tensorwise" branches below.
+inline bool IsTensorwiseMode(uint32_t wire)
+{
+    return fa_quant::IsTensorwiseFp8(fa_quant::FromWire(wire));
+}
 
 inline uint32_t CeilDiv(uint32_t a, uint32_t b)
 {
@@ -90,12 +101,12 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void *args)
     tilingData->innerPrec = 0;
     tilingData->actSeqAval = 0;
     tilingData->qBaseTile = qBaseTile;
-    tilingData->kvBaseTile = metaArgs->quantMode == 1 ? 256U : BASE_KV_SIZE;
+    tilingData->kvBaseTile = IsTensorwiseMode(metaArgs->quantMode) ? 256U : BASE_KV_SIZE;
     tilingData->quantMode = metaArgs->quantMode;
     tilingData->qkL1TileM = qBaseTile;
     tilingData->qkL1TileN = 256;
     tilingData->qkL1TileKLeft = embeddingSizeAligned16;
-    tilingData->qkL1TileKRight = metaArgs->quantMode == 1 ? 128U : 192U;
+    tilingData->qkL1TileKRight = IsTensorwiseMode(metaArgs->quantMode) ? 128U : 192U;
     tilingData->pvL1TileM = qBaseTile;
     tilingData->pvL1TileN = embeddingSizeVAligned16;
     tilingData->pvL1TileKLeft = tilingData->kvBaseTile;
@@ -158,7 +169,7 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void *args)
         // isVarlen == 0 (see flash_api.cpp: seqlensQAddr == 0).
         const auto shape = fa950_task::MakeShape(qSeqlen, metaArgs->numHeads, metaArgs->numHeadsK,
             qBaseTile, metaArgs->batch, metaArgs->blockDim, seqlensQ == nullptr,
-            metaArgs->quantMode != 0U, metaArgs->maskType != 0U,
+            IsTensorwiseMode(metaArgs->quantMode), metaArgs->maskType != 0U,
             tinyKvFusion);
         const uint32_t curTaskNum = shape.totalTasks;
         tilingData->fusedCrossGroup |= shape.tailRows && shape.tailHeadTile > groupSize;
@@ -180,7 +191,7 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void *args)
     tilingData->pvOutSize = fa_metadata::Mm2OutSize(blockDim);
     tilingData->UpdateSize = fa_metadata::UpdateOutSize(blockDim);
 
-    if (metaArgs->quantMode == 0U && metaArgs->maskType != 4U && metaArgs->numSplits == 0U) {
+    if (!IsTensorwiseMode(metaArgs->quantMode) && metaArgs->maskType != 4U && metaArgs->numSplits == 0U) {
         fa950_fd::Build(
             *tilingData, metaArgs->blockDim, metaArgs->numSplits,
             [&](uint32_t i) {

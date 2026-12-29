@@ -6,6 +6,8 @@
 #include <torch/extension.h>
 
 #include "../../profiling/fa_profiled_command.hpp"
+// Tri-state quantization mode (single source of truth).
+#include "../common/quant_mode.hpp"
 #include "mha_fwd.cpp"
 #include "../../custom_mask/ascend950/tree_host.hpp"
 #include "mha_bwd.cpp"
@@ -52,8 +54,13 @@ at::Tensor get_scheduler_metadata(int64_t batch_size, int64_t max_seqlen_q, int6
     TORCH_CHECK(batch_size > 0, "batch size must be positive");
     TORCH_CHECK(num_heads_q % num_heads_kv == 0, "Number of heads in key/value must divide number of heads in query");
     TORCH_CHECK(num_splits == 0 || num_splits == 1, "950 backend (v3) only supports num_splits=0 or 1");
-    TORCH_CHECK(quant_mode == 0 || quant_mode == 1, "unsupported quantization mode");
-    TORCH_CHECK(quant_mode != 1 || (headdim == 128 && headdim_v == 128),
+    // Tri-state wire value: 0 = none, 1 = tensorwise FP8, 2 = native MXFP8.
+    // MX metadata is fully supported here even though mha_fwd cannot launch an
+    // MX kernel instance yet, so scheduling for MX can be prepared and tested
+    // ahead of M2.
+    TORCH_CHECK(quant_mode == kQuantModeNone || quant_mode == kQuantModeTensorwiseFp8 || quant_mode == kQuantModeMxFp8,
+                "unsupported quantization mode");
+    TORCH_CHECK(quant_mode != kQuantModeTensorwiseFp8 || (headdim == 128 && headdim_v == 128),
                 "950 V3 FP8 requires Q/K/V head dimensions of 128");
 
     TORCH_CHECK(cache_seqlens.has_value() || cu_seqlens_k.has_value(), "cache_seqlens or cu_seqlens_k is required");
@@ -336,7 +343,25 @@ PYBIND11_MODULE(flash_attn_npu_3_950, m)
 {
     fa_profile::RegisterProfilingCallback();
     m.doc() = "FlashAttention v3 — Ascend 950 backend";
-    m.def("fwd", &mha_fwd, "Forward pass, with KV-cache (Ascend 950)");
+    // Historical binding was positional-only (no py::arg list), so appending the
+    // three native-MXFP8 block-scale parameters to `mha_fwd` silently made them
+    // *required*: a function pointer loses C++ default arguments, so every
+    // existing 36-argument positional call started failing with
+    // "incompatible function arguments". Name every argument explicitly and give
+    // the three new ones pybind defaults, which keeps the historical positional
+    // order and arity valid and additionally lets the Python layer pass MX
+    // scales by keyword.
+    m.def("fwd", &mha_fwd, "Forward pass, with KV-cache (Ascend 950)", py::arg("q"), py::arg("k"), py::arg("v"),
+          py::arg("k_new"), py::arg("v_new"), py::arg("q_v"), py::arg("out"), py::arg("cu_seqlens_q"),
+          py::arg("cu_seqlens_k"), py::arg("cu_seqlens_k_new"), py::arg("seqused_q"), py::arg("seqused_k"),
+          py::arg("max_seqlen_q"), py::arg("max_seqlen_k"), py::arg("page_table"), py::arg("kv_batch_idx"),
+          py::arg("leftpad_k"), py::arg("rotary_cos"), py::arg("rotary_sin"), py::arg("seqlens_rotary"),
+          py::arg("q_descale"), py::arg("k_descale"), py::arg("v_descale"), py::arg("softmax_scale"),
+          py::arg("is_causal"), py::arg("window_size_left"), py::arg("window_size_right"), py::arg("attention_chunk"),
+          py::arg("softcap"), py::arg("is_rotary_interleaved"), py::arg("scheduler_metadata"), py::arg("num_splits"),
+          py::arg("pack_gqa"), py::arg("sm_margin"), py::arg("return_softmax_lse"), py::arg("layout"),
+          // Native MXFP8 E8M0 block scales (optional; appended at the end).
+          py::arg("mx_scale_q") = py::none(), py::arg("mx_scale_k") = py::none(), py::arg("mx_scale_v") = py::none());
     // Deprecated and no longer maintained.
     m.def("tree_fwd", &fa3_mask::TreeForward950, "Custom-mask forward");
     m.def("get_scheduler_metadata", &get_scheduler_metadata, "Precompute scheduler metadata (tiling) on AICPU",

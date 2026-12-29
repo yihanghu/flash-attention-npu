@@ -35,6 +35,11 @@
 #include "tla/tensor.hpp"
 #include "tla/layout.hpp"
 
+// Tri-state quantization mode: the custom-mask tree kernel is unquantized
+// only (tree_host.hpp rejects FP8), so its rescale-O epilogue must be
+// instantiated with the explicit "None" tag rather than inferred from
+// ElementV.
+#include "../../ascend950/common/quant_mode.hpp"
 #include "../../ascend950/flash_attn_npu_3/kernel_common.hpp"
 #include "../../ascend950/flash_attn_npu_3/fa_block.h"
 #include "tree_rescale.hpp"
@@ -810,7 +815,8 @@ __schedmode__(1) CATLASS_GLOBAL
     using DispatchPolicyRescaleO = Epilogue::EpilogueFARescaleO;
     using TileCopyRescaleO = Epilogue::Tile::TileCopyRescaleO<ArchTag, ElementO, LayoutO, LayoutOTmp>;
     using EpilogueRescaleO = Epilogue::Block::BlockEpilogue<DispatchPolicyRescaleO, ElementO, ElementOTmp, ElementS,
-                                                            ElementV, TileCopyRescaleO, Arch::PositionL0C>;
+                                                            ElementV, TileCopyRescaleO, Arch::PositionL0C,
+                                                            fa_quant::QuantKindTag<fa_quant::QuantKind::None>>;
 
     using Kernel =
         TreeForwardKernel950<BlockMmadQK, EpilogueOnlineSoftmax, BlockMmadPV, EpilogueRescaleO, kvcacheType, LseMode>;

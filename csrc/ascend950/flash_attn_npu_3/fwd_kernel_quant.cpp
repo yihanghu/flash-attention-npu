@@ -638,7 +638,7 @@ class FAIKernel950 {
                 AscendC::PipeBarrier<PIPE_ALL>();
                 AscendC::SyncAll<false>();
 #ifdef __DAV_VEC__
-                FlashDecodeCombine950<ElementO, LseMode, 1> combine(resource);
+                FlashDecodeCombine950<ElementO, LseMode, fa_quant::QuantKind::TensorwiseFp8> combine(resource);
                 combine(params);
 #endif
             }
@@ -913,8 +913,11 @@ __schedmode__(1) CATLASS_GLOBAL
     // rescale O
     using DispatchPolicyRescaleO = Epilogue::EpilogueFARescaleO;
     using TileCopyRescaleO = Epilogue::Tile::TileCopyRescaleO<ArchTag, ElementO, LayoutO, LayoutOTmp>;
-    using EpilogueRescaleO = Epilogue::Block::BlockEpilogue<DispatchPolicyRescaleO, ElementO, ElementOTmp, ElementS,
-                                                            ElementV, TileCopyRescaleO, Arch::PositionL0C>;
+    using EpilogueRescaleO =
+        Epilogue::Block::BlockEpilogue<DispatchPolicyRescaleO, ElementO, ElementOTmp, ElementS, ElementV,
+                                       TileCopyRescaleO, Arch::PositionL0C,
+                                       // Tensorwise FP8 kernel: fixed 1/256 P scale, FP8 FlashDecode layout.
+                                       fa_quant::QuantKindTag<fa_quant::QuantKind::TensorwiseFp8>>;
 
     using Kernel = FAIKernel950<BlockMmadQK, EpilogueOnlineSoftmax, BlockMmadPV, EpilogueRescaleO, qFormat, kvFormat,
                                 kvcacheType, kvcacheShape, maskCategory, cacheLayout, LseMode>;

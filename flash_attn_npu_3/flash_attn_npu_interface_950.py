@@ -54,6 +54,44 @@ _LAYOUT_BSND = 1
 _LAYOUT_BNSD = 2
 
 
+# ─── tri-state quantization mode (csrc/ascend950/common/quant_mode.hpp) ───
+# The Q/K/V dtype alone must never select the schedule: native MXFP8 stores
+# float8_e4m3fn data exactly like tensorwise FP8. The *scale kind* does.
+_QUANT_MODE_NONE = 0
+_QUANT_MODE_TENSORWISE_FP8 = 1
+_QUANT_MODE_MXFP8 = 2
+
+
+def _is_e8m0_scale(scale):
+    """True for an E8M0 block-scale tensor (uint8 bytes or float8_e8m0fnu)."""
+    if scale is None:
+        return False
+    e8m0 = getattr(torch, "float8_e8m0fnu", None)
+    return scale.dtype == torch.uint8 or (e8m0 is not None and scale.dtype == e8m0)
+
+
+def _quant_mode(
+    q,
+    q_descale=None,
+    k_descale=None,
+    v_descale=None,
+    mx_scale_q=None,
+    mx_scale_k=None,
+    mx_scale_v=None,
+):
+    """Return the wire quantization mode for this call.
+
+    E8M0 bytes on either the native ``mx_scale_*`` slots or the descale slots
+    select native MXFP8; otherwise FP8 data means tensorwise FP8 and anything
+    else is unquantized.
+    """
+    if any(x is not None for x in (mx_scale_q, mx_scale_k, mx_scale_v)):
+        return _QUANT_MODE_MXFP8
+    if any(_is_e8m0_scale(x) for x in (q_descale, k_descale, v_descale)):
+        return _QUANT_MODE_MXFP8
+    return _QUANT_MODE_TENSORWISE_FP8 if q.dtype == torch.float8_e4m3fn else _QUANT_MODE_NONE
+
+
 def _backward_head_dims(qk_dim, v_dim):
     """Round asymmetric backward inputs up to an implemented head-dim bucket."""
     if not 0 < v_dim < qk_dim <= 512:
@@ -452,7 +490,10 @@ def _flash_attn_forward_fake(
     is_varlen_q = cu_seqlens_q is not None
     if is_varlen_q:
         _validate_varlen_query(q, cu_seqlens_q, max_seqlen_q=max_seqlen_q)
-    out_dtype = torch.bfloat16 if q.dtype == torch.float8_e4m3fn else q.dtype
+    # Only tensorwise FP8 narrows the output to BF16; native MXFP8 keeps the
+    # caller's dtype, exactly like the C++ entry.
+    mode = _quant_mode(q, q_descale, k_descale, v_descale)
+    out_dtype = torch.bfloat16 if mode == _QUANT_MODE_TENSORWISE_FP8 else q.dtype
     head_size_v = v.size(-1)
 
     if is_varlen_q:
@@ -1070,7 +1111,9 @@ def get_scheduler_metadata(
         headdim_v = headdim
     if qkv_dtype not in (torch.float16, torch.bfloat16, torch.float8_e4m3fn):
         raise ValueError("qkv_dtype must be FP16, BF16 or FP8_E4M3FN")
-    quant_mode = 1 if qkv_dtype == torch.float8_e4m3fn else 0
+    quant_mode = (
+        _QUANT_MODE_TENSORWISE_FP8 if qkv_dtype == torch.float8_e4m3fn else _QUANT_MODE_NONE
+    )
     if cu_seqlens_k_new is not None or max_seqlen_k_new:
         raise ValueError("Ascend 950 does not support append-KV (cu_seqlens_k_new)")
     if cache_leftpad is not None:
@@ -1206,7 +1249,12 @@ class FlashAttnFunc(torch.autograd.Function):
             )
         if softmax_scale is None:
             softmax_scale = q.shape[-1] ** (-0.5)
-        quant_mode = 1 if q.dtype == torch.float8_e4m3fn else 0
+        quant_mode = _quant_mode(q, q_descale, k_descale, v_descale)
+        if quant_mode == _QUANT_MODE_MXFP8:
+            raise NotImplementedError(
+                "Ascend950 v3 training scaffold has no native MXFP8 path: MX block scales "
+                "are not wired into the autograd scaffold"
+            )
 
         # get_scheduler_metadata only takes numbers and reads them as BSND, so the sizes
         # below come from the pre-detection shapes; BNSD only re-views the same storage.
@@ -1265,8 +1313,8 @@ class FlashAttnFunc(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dout, *unused_grads):
-        if ctx.quant_mode == 1:
-            raise NotImplementedError("Ascend950 V3 FP8 supports forward only")
+        if ctx.quant_mode != _QUANT_MODE_NONE:
+            raise NotImplementedError("Ascend950 V3 quantized (FP8) supports forward only")
         q, k, v, out, softmax_lse = ctx.saved_tensors
         dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
         _flash_attn_backward(
@@ -1337,7 +1385,12 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             )
         if softmax_scale is None:
             softmax_scale = q.shape[-1] ** (-0.5)
-        quant_mode = 1 if q.dtype == torch.float8_e4m3fn else 0
+        quant_mode = _quant_mode(q, q_descale, k_descale, v_descale)
+        if quant_mode == _QUANT_MODE_MXFP8:
+            raise NotImplementedError(
+                "Ascend950 v3 training scaffold has no native MXFP8 path: MX block scales "
+                "are not wired into the autograd scaffold"
+            )
 
         seqused_q = _maybe_contiguous(seqused_q)
         seqused_k = _maybe_contiguous(seqused_k)
@@ -1404,8 +1457,8 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dout, *unused_grads):
-        if ctx.quant_mode == 1:
-            raise NotImplementedError("Ascend950 V3 FP8 supports forward only")
+        if ctx.quant_mode != _QUANT_MODE_NONE:
+            raise NotImplementedError("Ascend950 V3 quantized (FP8) supports forward only")
         q, k, v, out, softmax_lse, cu_q, cu_k, seqused_q, seqused_k = ctx.saved_tensors
         dq, dk, dv = _flash_attn_backward_allocating(
             dout,
