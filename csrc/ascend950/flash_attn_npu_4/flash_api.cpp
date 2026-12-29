@@ -22,6 +22,10 @@
 // flash_api.cpp is a host TU and must not use ASC launch syntax.
 #include "aicpu_launch.hpp"
 
+// M1 native-MXFP8 spike: the kernels live in mx_spike_kernel.cpp (ASC TU) and
+// only the POD launch ABI is shared with this host TU.
+#include "mxfp8/mx_spike_args.hpp"
+
 template <typename Writer>
 static at::Tensor GetSchedulerMetadataImpl(FAMetadataArgs args, const at::Tensor& cache_seqlens,
                                            const std::optional<at::Tensor>& cu_seqlens_q,
@@ -341,6 +345,89 @@ std::vector<at::Tensor> mha_combine(at::Tensor out_partial, at::Tensor lse_parti
     return {out, lse_out};
 }
 
+// M1 native-MXFP8 spike (design doc 7.2). Debug entry: it runs the single-tile
+// prototype chain of csrc/ascend950/common/mxfp8/mx_spike.hpp on already padded
+// buffers and returns the FP32 result, the LSE and the device-written P / P
+// scale so a probe can check the dynamic E8M0 quantization against the golden.
+// It is not a public API and takes no part in the BF16 / FP16 / FP8 paths.
+std::vector<at::Tensor> mx_spike_fwd(at::Tensor q, at::Tensor q_scale, at::Tensor k, at::Tensor k_scale, at::Tensor v,
+                                     at::Tensor v_scale, at::Tensor mask, double softmax_scale, int64_t sq, int64_t skv,
+                                     int64_t dqk, int64_t dv)
+{
+    const c10::OptionalDeviceGuard device_guard(device_of(q));
+    TORCH_CHECK(q.device().type() == at::kPrivateUse1, "mx_spike_fwd requires NPU tensors");
+    const auto check = [](const at::Tensor& t, at::ScalarType dtype, const char* name) {
+        TORCH_CHECK(t.device().type() == at::kPrivateUse1 && t.scalar_type() == dtype && t.is_contiguous(), name,
+                    " must be a contiguous NPU tensor of the expected dtype");
+    };
+    check(q, at::kByte, "q");
+    check(q_scale, at::kByte, "q_scale");
+    check(k, at::kByte, "k");
+    check(k_scale, at::kByte, "k_scale");
+    check(v, at::kByte, "v");
+    check(v_scale, at::kByte, "v_scale");
+    check(mask, at::kFloat, "mask");
+
+    TORCH_CHECK(q.dim() == 2 && k.dim() == 2 && v.dim() == 2, "q/k/v must be [rows, cols]");
+    const int64_t sq_pad = q.size(0), dqk_pad = q.size(1);
+    const int64_t skv_pad = k.size(0), dv_pad = v.size(1);
+    TORCH_CHECK(k.size(1) == dqk_pad && v.size(0) == skv_pad, "q/k/v padded shapes disagree");
+    TORCH_CHECK(q_scale.dim() == 2 && q_scale.size(0) == sq_pad && q_scale.size(1) == dqk_pad / 32,
+                "q_scale must be [sqPad, dqkPad / 32]");
+    TORCH_CHECK(k_scale.dim() == 2 && k_scale.size(0) == skv_pad && k_scale.size(1) == dqk_pad / 32,
+                "k_scale must be [skvPad, dqkPad / 32]");
+    TORCH_CHECK(v_scale.dim() == 3 && v_scale.size(0) == skv_pad / 64 && v_scale.size(1) == dv_pad &&
+                    v_scale.size(2) == 2,
+                "v_scale must be [skvPad / 64, dvPad, 2]");
+    TORCH_CHECK(mask.dim() == 1 && mask.size(0) == skv_pad, "mask must be [skvPad]");
+    TORCH_CHECK(sq_pad % 128 == 0 && skv_pad % 128 == 0 && dqk_pad % 64 == 0 && dv_pad % 128 == 0,
+                "padded shapes must be 128/128/64/128 aligned");
+    TORCH_CHECK(sq > 0 && sq <= sq_pad && skv > 0 && skv <= skv_pad && dqk > 0 && dqk <= dqk_pad && dv > 0 &&
+                    dv <= dv_pad,
+                "logical extents must fit inside the padded shapes");
+
+    const auto float_options = q.options().dtype(at::kFloat);
+    const auto byte_options = q.options().dtype(at::kByte);
+    at::Tensor s = at::empty({sq_pad, skv_pad}, float_options);
+    at::Tensor p = at::empty({sq_pad, skv_pad}, byte_options);
+    at::Tensor p_scale = at::empty({sq_pad, skv_pad / 32}, byte_options);
+    at::Tensor pv = at::empty({sq_pad, dv_pad}, float_options);
+    at::Tensor stats = at::empty({sq_pad, FaMxSpike::kStatsFloats}, float_options);
+    at::Tensor out = at::empty({sq_pad, dv_pad}, float_options);
+    at::Tensor lse = at::empty({sq_pad, FaMxSpike::kStatsFloats}, float_options);
+
+    FaMxSpike::MxSpikeArgs args{};
+    args.qAddr = reinterpret_cast<uint64_t>(q.data_ptr());
+    args.qScaleAddr = reinterpret_cast<uint64_t>(q_scale.data_ptr());
+    args.kAddr = reinterpret_cast<uint64_t>(k.data_ptr());
+    args.kScaleAddr = reinterpret_cast<uint64_t>(k_scale.data_ptr());
+    args.vAddr = reinterpret_cast<uint64_t>(v.data_ptr());
+    args.vScaleAddr = reinterpret_cast<uint64_t>(v_scale.data_ptr());
+    args.maskAddr = reinterpret_cast<uint64_t>(mask.data_ptr());
+    args.sAddr = reinterpret_cast<uint64_t>(s.data_ptr());
+    args.pAddr = reinterpret_cast<uint64_t>(p.data_ptr());
+    args.pScaleAddr = reinterpret_cast<uint64_t>(p_scale.data_ptr());
+    args.pvAddr = reinterpret_cast<uint64_t>(pv.data_ptr());
+    args.statsAddr = reinterpret_cast<uint64_t>(stats.data_ptr());
+    args.outAddr = reinterpret_cast<uint64_t>(out.data_ptr());
+    args.lseAddr = reinterpret_cast<uint64_t>(lse.data_ptr());
+    args.sqPad = static_cast<uint32_t>(sq_pad);
+    args.skvPad = static_cast<uint32_t>(skv_pad);
+    args.dqkPad = static_cast<uint32_t>(dqk_pad);
+    args.dvPad = static_cast<uint32_t>(dv_pad);
+    args.aicCoreNum = platform_ascendc::PlatformAscendCManager::GetInstance()->GetCoreNumAic();
+    args.aivCoreNum = platform_ascendc::PlatformAscendCManager::GetInstance()->GetCoreNumAiv();
+    args.softmaxScale = static_cast<float>(softmax_scale);
+
+    const auto current = c10_npu::getCurrentNPUStream();
+    FaMxSpike::mx_spike_launch(args, reinterpret_cast<void*>(current.stream(false)));
+    for (const auto& tensor : {q, q_scale, k, k_scale, v, v_scale, mask, s, p, p_scale, pv, stats, out, lse}) {
+        c10_npu::NPUCachingAllocator::recordStream(tensor.storage().data_ptr(), current);
+    }
+    return {out.narrow(0, 0, sq).narrow(1, 0, dv).contiguous(), lse.narrow(0, 0, sq).select(1, 0).contiguous(), p,
+            p_scale};
+}
+
 PYBIND11_MODULE(flash_attn_npu_4_950, m)
 {
     fa_profile::RegisterProfilingCallback();
@@ -364,4 +451,8 @@ PYBIND11_MODULE(flash_attn_npu_4_950, m)
           py::arg("lse_partial"), py::arg("out") = py::none(), py::arg("out_dtype") = py::none(),
           py::arg("cu_seqlens") = py::none(), py::arg("seqused") = py::none(),
           py::arg("virtual_batch_idx") = py::none(), py::arg("return_lse") = true);
+    // M1 native-MXFP8 spike debug entry (design doc 7.2); not a public API.
+    m.def("mx_spike_fwd", &mx_spike_fwd, "M1 native-MXFP8 spike (padded single-tile prototype)", py::arg("q"),
+          py::arg("q_scale"), py::arg("k"), py::arg("k_scale"), py::arg("v"), py::arg("v_scale"), py::arg("mask"),
+          py::arg("softmax_scale"), py::arg("sq"), py::arg("skv"), py::arg("dqk"), py::arg("dv"));
 }

@@ -996,6 +996,10 @@ src_ascend950_v4 += [ascend950_bwd_entry, ascend950_d512_bwd]
 src_ascend950_v4 += glob.glob(
     os.path.join(this_dir, "csrc/ascend950/flash_attn_npu_4", "combine_kernel.cpp"), recursive=True
 )
+# M1 native-MXFP8 spike launcher (ASC TU; host TU must not use <<<>>>).
+src_ascend950_v4 += glob.glob(
+    os.path.join(this_dir, "csrc/ascend950/flash_attn_npu_4", "mx_spike_kernel.cpp"), recursive=True
+)
 
 if BUILD_EXTENSIONS:
     if BUILD_VERSION in ("v2", "all") and BUILD_NPU in ("910", "all"):
