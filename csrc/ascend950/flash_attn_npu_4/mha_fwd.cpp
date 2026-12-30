@@ -42,6 +42,10 @@
 // ASC launch syntax.
 #include "aicpu_launch.hpp"
 
+// Native MXFP8 forward (design doc 10.2 / 10.3 / 10.5): a self-contained host
+// entry that never threads through the FA4 tiling / scheduler-metadata path.
+#include "mx_fwd_host.hpp"
+
 template <typename Writer>
 static at::Tensor GetSchedulerMetadataImpl(FAMetadataArgs args, const at::Tensor& cache_seqlens,
                                            const std::optional<at::Tensor>& cu_seqlens_q,
@@ -132,16 +136,37 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> q_v_
         TORCH_CHECK(is_e8m0(*scale), name, " must hold E8M0 bytes (torch.uint8 or torch.float8_e8m0fnu)");
     }
     if (mx_mode) {
-        // The launch contract is fully wired (FwdLaunchArgs::q/k/v_mx_scale_device,
-        // kQuantModeMxFp8, tri-state tiling and metadata), but no native MX
-        // kernel instance exists yet: launch_fwd_dispatch() traps on
-        // quant_mode == kQuantModeMxFp8. Reject before any device work so an MX
-        // call can never be misread as tensorwise FP8 or silently fall back to
-        // a BF16 kernel. Scheduler metadata for MX is already available through
-        // get_scheduler_metadata(quant_mode=2).
-        TORCH_CHECK(false, "native MXFP8 (quantMode=2) has no kernel instance yet: mha_fwd cannot run it. "
-                           "Use get_scheduler_metadata(quant_mode=2) for MX scheduler metadata, or the "
-                           "catlass_dsl MXFP8 path for MX attention.");
+        // Native MXFP8 delegates to its own host entry before the shared v4 body
+        // runs, so that paged K/V may stay non-contiguous (the shared body
+        // force-checks contiguity for every quantized mode at the CHECK_CONTIGUOUS
+        // pair below) and so MX never reaches the tensorwise tiling / metadata
+        // machinery (design doc 10.4.3 assigns that integration to Phase B).
+        //
+        // The generic v4 rejections live downstream of this delegate, so repeat
+        // the ones MX must honour too.
+        TORCH_CHECK(!min_seqlen_k_.has_value(), "950 backend (v4) does not support min_seqlen_k");
+        TORCH_CHECK(!gather_kv_indices_.has_value(), "950 backend (v4) does not support gather_kv_indices");
+        TORCH_CHECK(!learnable_sink_.has_value(), "950 backend (v4) does not support learnable_sink");
+        TORCH_CHECK(!pack_gqa_.has_value() || !pack_gqa_.value(), "950 backend (v4) does not support pack_gqa");
+        TORCH_CHECK(!q_v_.has_value(), "950 backend (v4) does not support a second query tensor (q_v)");
+        TORCH_CHECK(num_splits >= 0, "950 backend (v4) requires num_splits >= 0");
+        TORCH_CHECK(softcap >= 0.0f, "softcap must be non-negative (0.0 disables softcap)");
+        TORCH_CHECK(q.device().type() == at::kPrivateUse1, "query must be on NPU");
+        TORCH_CHECK(k.device() == q.device() && v.device() == q.device(),
+                    "query, key and value must be on the same NPU device");
+        TORCH_CHECK(k.dtype() == q_dtype, "query and key must have the same dtype");
+        TORCH_CHECK(v.dtype() == q_dtype, "query and value must have the same dtype");
+        // E8M0 block scales may arrive either on the mx_scale_* slots or on the
+        // descale slots (never both, checked above); all three are required.
+        const auto& mxScaleQ = mx_scale_q_.has_value() ? mx_scale_q_ : q_descale_;
+        const auto& mxScaleK = mx_scale_k_.has_value() ? mx_scale_k_ : k_descale_;
+        const auto& mxScaleV = mx_scale_v_.has_value() ? mx_scale_v_ : v_descale_;
+        TORCH_CHECK(mxScaleQ.has_value() && mxScaleK.has_value() && mxScaleV.has_value(),
+                    "native MXFP8 (quantMode=2) requires all three E8M0 block-scale tensors (query, key and value)");
+        return FaMxFwd::mx_fwd_host(q, k, v, out_, cu_seqlens_q_, cu_seqlens_k_, seqused_q_, seqused_k_, max_seqlen_q_,
+                                    max_seqlen_k_, page_table_, softmax_scale_, is_causal, window_size_left,
+                                    window_size_right, softcap, num_splits, return_lse, scheduler_metadata_, layout,
+                                    build_scheduler_metadata, mxScaleQ.value(), mxScaleK.value(), mxScaleV.value());
     }
     TORCH_CHECK(q.device().type() == at::kPrivateUse1, "query must be on NPU");
     TORCH_CHECK(k.device() == q.device() && v.device() == q.device(),
@@ -341,7 +366,10 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> q_v_
     set_descale(q_descale_, qDescale);
     set_descale(k_descale_, kDescale);
     set_descale(v_descale_, vDescale);
-    const auto output_dtype = tensorwiseFp8 ? at::kBFloat16 : q.scalar_type();
+    // Design doc 10.5 decision 1: native MXFP8 output is always BF16 and never
+    // inherits Q's fp8 dtype, exactly like tensorwise FP8. (MX itself returns
+    // through mx_fwd_host before reaching here, which applies the same rule.)
+    const auto output_dtype = quantMode != kQuantModeNone ? at::kBFloat16 : q.scalar_type();
     std::vector<int64_t> output_sizes(q.sizes().begin(), q.sizes().end());
     output_sizes.back() = head_size_v;
     if (layout_enum == FwdLayout::BNSD) {
@@ -353,7 +381,8 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> q_v_
     at::Tensor out;
     if (out_.has_value()) {
         out = out_.value();
-        TORCH_CHECK(out.scalar_type() == output_dtype, "output dtype must be BF16 for FP8, otherwise match inputs");
+        TORCH_CHECK(out.scalar_type() == output_dtype,
+                    "output dtype must be BF16 for tensorwise FP8 and native MXFP8, otherwise match inputs");
         TORCH_CHECK(out.device() == q.device(), "output must be on the same device as query");
         TORCH_CHECK(out.sizes().vec() == output_sizes,
                     "output shape must match query except for the last dimension, which must match value");
@@ -549,6 +578,31 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> q_v_
                     "scheduler_metadata must be a contiguous NPU byte tensor");
         TORCH_CHECK(metadata.nbytes() == fa_metadata::MetadataBytes(false),
                     "scheduler_metadata has incompatible mask/layout size");
+        // Design doc 10.5 decision 6: the serialized tiling records the
+        // quantization mode it was built for, and the schedule itself differs
+        // between the modes (tile shape / FlashDecode split), so reusing a
+        // metadata across modes must be rejected instead of silently
+        // reinterpreting the schedule. Read only the 4-byte field back.
+        //
+        // A host-side read of a device tensor value is illegal while the stream
+        // is capturing (aclrtMemcpy 107030), so the read below is skipped during
+        // capture: the Python adapter remembers the mode of every metadata built
+        // through get_scheduler_metadata and rejects a cross-mode reuse there,
+        // which keeps decision 6 enforceable inside an NPUGraph capture.
+        aclmdlRICaptureStatus captureStatus = ACL_MODEL_RI_CAPTURE_STATUS_NONE;
+        const bool capturing = aclmdlRICaptureGetInfo(aclStream, &captureStatus, nullptr) == ACL_SUCCESS &&
+                               captureStatus != ACL_MODEL_RI_CAPTURE_STATUS_NONE;
+        if (!capturing) {
+            const int64_t modeOffset = static_cast<int64_t>(offsetof(FAInferStaticTilingData, quantMode));
+            const auto recorded = metadata.narrow(0, modeOffset, static_cast<int64_t>(sizeof(uint32_t)))
+                                      .to(at::Device(at::kCPU))
+                                      .view(at::kInt);
+            const int32_t recordedMode = recorded.item<int32_t>();
+            TORCH_CHECK(recordedMode == static_cast<int32_t>(quantMode),
+                        "scheduler_metadata was built for quantMode=", recordedMode,
+                        " but this forward runs quantMode=", quantMode,
+                        ": the two schedules are not interchangeable (design doc 10.5 decision 6)");
+        }
         // Alias only the read-only scheduling buffer. Each forward owns a small
         // runtime buffer, so different streams never overwrite shared metadata.
         tiling_dev = metadata;

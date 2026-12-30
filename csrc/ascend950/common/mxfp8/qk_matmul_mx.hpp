@@ -39,6 +39,16 @@ class BlockQkMatmulMx {
           kGroups_(dqkPad / FaMx::GROUP_SIZE)
     {}
 
+    // Production overload: the staged UB plan. Only the S base is kept, and only
+    // so that the gate-shaped operator() below still works; the production
+    // kernel calls LoadK / ComputeQK with an explicit per-stage S offset.
+    __aicore__ inline BlockQkMatmulMx(Catlass::Arch::Resource<ArchTag>& resource, const fa950_mx_plan::L1Plan& l1Plan,
+                                      const fa950_mx_plan::UbPlanStaged& ubPlan, uint32_t qRows, uint32_t kvTile,
+                                      uint32_t dqkPad)
+        : resource_(resource), l1Plan_(l1Plan), ubPlan_{ubPlan.s, ubPlan.oTmp}, qRows_(qRows), kvTile_(kvTile),
+          dqkPad_(dqkPad), kGroups_(dqkPad / FaMx::GROUP_SIZE)
+    {}
+
     // Q is persistent across the KV tile loop, so it is loaded once. The Q data
     // slot and the Q scale slot both come from the plan.
     __aicore__ inline void LoadQ(AscendC::GlobalTensor<ElementData> qGm, AscendC::GlobalTensor<ElementScale> qScaleGm)
@@ -58,21 +68,42 @@ class BlockQkMatmulMx {
     // sFlag is the S UB hand-over: the AIC waits for the AIV to release the
     // slice before the fixpipe and sets it again once S is there. The same id
     // carries both directions, which is why it is both waited on and set here.
+    //
+    // This is the stage-0 form the M2-0 gate kernel uses; the production kernel
+    // calls LoadK / ComputeQK with explicit per-stage offsets instead.
     __aicore__ inline void operator()(AscendC::GlobalTensor<ElementData> kGm,
                                       AscendC::GlobalTensor<ElementScale> kScaleGm, Catlass::Arch::FlagID sFlag)
     {
+        LoadK(kGm, kScaleGm, l1Plan_.kData, l1Plan_.kScale);
+        ComputeQK(l1Plan_.kData, l1Plan_.kScale, ubPlan_.s, sFlag);
+    }
+
+    // GM -> L1 for one K tile, into the K L1 stage at kDataOffset / kScaleOffset.
+    //
+    // Split out of operator() so the production pipeline can prefetch the next
+    // tile into the other K stage while this tile's matmul runs. The trailing
+    // PipeBarrier<PIPE_ALL> keeps the load ordered before anything reads the
+    // slot, which is what the gate kernel relied on.
+    __aicore__ inline void LoadK(AscendC::GlobalTensor<ElementData> kGm, AscendC::GlobalTensor<ElementScale> kScaleGm,
+                                 uint32_t kDataOffset, uint32_t kScaleOffset)
+    {
         // K data: GM ColumnMajor (d, kv) -> L1 nZ.
-        CopyGmToL1ColNz{}(RtL1(resource_.l1Buf.template GetBufferByByte<ElementData>(l1Plan_.kData),
+        CopyGmToL1ColNz{}(RtL1(resource_.l1Buf.template GetBufferByByte<ElementData>(kDataOffset),
                                tla::MakeLayout<ElementData, TagNz>(dqkPad_, kvTile_)),
                           RtGm(kGm, tla::MakeLayout<ElementData, TagCol>(dqkPad_, kvTile_)));
         // K scale: B side, GM ColumnMajor (groups, kv) -> L1 nN. The GM element
         // order is the native head-major [kv][groups], so no host adaptation is
         // needed as long as the group count is even (dqkPad is 64-aligned).
-        CopyGmToL1ScaleBCol{}(RtL1(resource_.l1Buf.template GetBufferByByte<ElementScale>(l1Plan_.kScale),
+        CopyGmToL1ScaleBCol{}(RtL1(resource_.l1Buf.template GetBufferByByte<ElementScale>(kScaleOffset),
                                    FaMx::MakeL1ScaleLayoutB(kGroups_, kvTile_)),
                               RtGm(kScaleGm, tla::MakeMxScaleLayout<ElementScale, TagCol, true>(kGroups_, kvTile_)));
         AscendC::PipeBarrier<PIPE_ALL>();
+    }
 
+    // L1 -> L0 -> mmad -> UB for one KV tile. sUbOffset selects the S UB stage.
+    __aicore__ inline void ComputeQK(uint32_t kDataOffset, uint32_t kScaleOffset, uint32_t sUbOffset,
+                                     Catlass::Arch::FlagID sFlag)
+    {
         // L1 -> L0. The A side keeps the zZ scale tile it was loaded with and
         // the B side keeps the nN one: isMxScaleForzZ / isMxScaleFornN are
         // rank-only predicates that both accept either tile, so a swapped pair
@@ -88,9 +119,9 @@ class BlockQkMatmulMx {
                       RtL1(resource_.l1Buf.template GetBufferByByte<ElementScale>(l1Plan_.qScale),
                            FaMx::MakeL1ScaleLayoutA(qRows_, kGroups_)));
         CopyL1ToL0BFromNz{}(l0B,
-                            RtL1(resource_.l1Buf.template GetBufferByByte<ElementData>(l1Plan_.kData),
+                            RtL1(resource_.l1Buf.template GetBufferByByte<ElementData>(kDataOffset),
                                  tla::MakeLayout<ElementData, TagNz>(dqkPad_, kvTile_)),
-                            RtL1(resource_.l1Buf.template GetBufferByByte<ElementScale>(l1Plan_.kScale),
+                            RtL1(resource_.l1Buf.template GetBufferByByte<ElementScale>(kScaleOffset),
                                  FaMx::MakeL1ScaleLayoutB(kGroups_, kvTile_)));
         AscendC::PipeBarrier<PIPE_ALL>();
 
@@ -104,7 +135,7 @@ class BlockQkMatmulMx {
         // SPLIT_M writes mSize / 2 rows into each sub-core's own UB at the same
         // logical base address.
         AicWaitCrossCore<PIPE_FIX>(sFlag);
-        CopyL0CToUbSplitM{}(RtUb(resource_.ubBuf.template GetBufferByByte<ElementAcc>(ubPlan_.s),
+        CopyL0CToUbSplitM{}(RtUb(resource_.ubBuf.template GetBufferByByte<ElementAcc>(sUbOffset),
                                  tla::MakeLayout<ElementAcc, TagRow>(qRows_, kvTile_)),
                             l0C);
         AicSetCrossCore<PIPE_FIX>(sFlag);

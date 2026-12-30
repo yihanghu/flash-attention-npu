@@ -141,13 +141,15 @@ class BlockOnlineSoftmaxMx {
         }
         AscendC::DataCopy(outGm[rowBase * dvPad_], oAcc_, static_cast<uint32_t>(subRows_ * dvPad_));
 
-        // LSE = m + ln(l). An all-masked row has l == 0 and gets -inf.
+        // LSE = m + ln(l). An all-masked row has l == 0 exactly (kRowMaxInit sits
+        // far above kMaskValue, so exp(s - m) underflows to 0) and gets +inf,
+        // matching BF16 FA4 950 / tensorwise FP8 (design doc 10.7).
         AscendC::Ln(chunk_, chunk_, static_cast<int32_t>(subRows_));
         AscendC::Add(chunk_, rowMax_, chunk_, static_cast<int32_t>(subRows_));
         AscendC::PipeBarrier<PIPE_ALL>();
         for (uint32_t r = 0U; r < subRows_; ++r) {
             if (!(rowSum_.GetValue(r) > 0.0f)) {
-                chunk_.SetValue(r, FaMx::BitsToFloat(0xFF800000U));
+                chunk_.SetValue(r, FaMx::BitsToFloat(0x7F800000U));
             }
         }
         AscendC::PipeBarrier<PIPE_ALL>();

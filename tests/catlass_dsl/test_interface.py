@@ -146,7 +146,13 @@ def test_optional_scales_select_quantized_attention(cpu_launch, packed, public):
     assert fa4.BlockScales is BlockScales
     assert not hasattr(module, name + "_with_quant")
     assert inspect.signature(entry).parameters["scales"].default is None
-    assert list(inspect.signature(entry).parameters)[-2:] == ["config", "scales"]
+    # ``config`` and ``scales`` stay the last parameters of the DSL entry; the
+    # public Ascend 950 entry appends the native MXFP8 scale keywords after them
+    # (design doc 10.2 / 10.5).
+    expected_tail = ["config", "scales"]
+    if public:
+        expected_tail += ["mx_scale_q", "mx_scale_k", "mx_scale_v"]
+    assert list(inspect.signature(entry).parameters)[-len(expected_tail) :] == expected_tail
     assert inspect.get_annotations(entry, eval_str=True)["config"] is None
     q = torch.zeros(1, 7, 2, 128, dtype=torch.float16)
     fp8 = torch.empty_like(q, dtype=torch.float8_e4m3fn)

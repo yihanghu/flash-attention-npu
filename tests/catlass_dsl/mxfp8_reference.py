@@ -326,6 +326,7 @@ def _reference(
     normalize_quantized=False,
     q_tile=128,
     kv_tile=128,
+    zero_denominator_lse=-torch.inf,
 ):
     """CPU online golden; sparse lists use the existing partial-then-full order.
 
@@ -337,6 +338,12 @@ def _reference(
     ``q_tile`` / ``kv_tile`` are the online-softmax block shapes. They default to
     the 128-wide production shape, so every existing caller is unaffected; the
     M2-0 gate kernel walks 256-wide KV tiles and passes ``kv_tile=256``.
+
+    ``zero_denominator_lse`` is the LSE written for a row whose softmax
+    denominator is exactly 0, i.e. a row with no visible key. It defaults to
+    ``-inf``, which is what the DSL Flex MX reference emits; the native C++ MX
+    kernel writes ``+inf`` instead (design doc 10.7), so the native-MX target
+    passes ``zero_denominator_lse=torch.inf``.
     """
     original_q = case["qkv"][0]
     original_v = case["qkv"][2]
@@ -441,7 +448,7 @@ def _reference(
                 empty = denominator == 0
                 output_denominator = quantized_denominator if normalize_quantized else denominator
                 out = torch.where(empty[:, None], 0.0, accum / output_denominator[:, None])
-                logsum = torch.where(empty, -torch.inf, m + denominator.log())
+                logsum = torch.where(empty, zero_denominator_lse, m + denominator.log())
                 if original_q.ndim == 3:
                     result[qoff + rows, h] = out
                     lse[h, qoff + rows] = logsum
@@ -544,6 +551,7 @@ def gate_reference(
     kv_tile=256,
     scores_in_float64=False,
     boundary_rel=1e-6,
+    zero_denominator_lse=-torch.inf,
 ):
     """CPU golden of the M2-0 gate kernel, including the per-tile L1P P scale.
 
@@ -567,6 +575,11 @@ def gate_reference(
 
     ``boundary_rel`` selects the FP8 rounding-boundary ambiguity accumulated into
     ``out_ambiguity`` (see :func:`fp8_rounding_ambiguity`).
+
+    ``zero_denominator_lse`` is the LSE written for a row whose denominator is
+    exactly 0 (no visible key). It defaults to ``-inf``; the M2-0 gate kernel now
+    writes ``+inf`` (design doc 10.7), so its callers pass
+    ``zero_denominator_lse=torch.inf``.
     """
     assert q.shape[0] == q_rows, "the gate kernel pads Q to q_rows"
     dqk_pad = q.shape[1]
@@ -636,7 +649,9 @@ def gate_reference(
     # global row max contributes exp(0) = 1 and no later tile rescales it.
     safe_denominator = torch.clamp(denominator, min=1.0)
     out = accum / safe_denominator[:, None]
-    lse = torch.where(denominator > 0, running_max + torch.log(safe_denominator), -torch.inf)
+    lse = torch.where(
+        denominator > 0, running_max + torch.log(safe_denominator), zero_denominator_lse
+    )
     return dict(
         out=out,
         lse=lse,

@@ -36,6 +36,16 @@ class BlockPvMatmulMx {
           kvGroups_(kvTile / FaMx::GROUP_SIZE)
     {}
 
+    // Production overload: the staged UB plan. Only the O-tmp base is kept, and
+    // only so that the gate-shaped operator() below still works; the production
+    // kernel calls LoadV / ComputePV with an explicit per-stage O offset.
+    __aicore__ inline BlockPvMatmulMx(Catlass::Arch::Resource<ArchTag>& resource, const fa950_mx_plan::L1Plan& l1Plan,
+                                      const fa950_mx_plan::UbPlanStaged& ubPlan, uint32_t qRows, uint32_t kvTile,
+                                      uint32_t dvPad)
+        : resource_(resource), l1Plan_(l1Plan), ubPlan_{ubPlan.s, ubPlan.oTmp}, qRows_(qRows), kvTile_(kvTile),
+          dvPad_(dvPad), kvGroups_(kvTile / FaMx::GROUP_SIZE)
+    {}
+
     // One KV tile.
     //
     // pFlag is the L1P P buffer hand-over and oFlag the O tmp UB hand-over;
@@ -43,21 +53,47 @@ class BlockPvMatmulMx {
     // slot but does NOT release it: the caller must call ReleasePBuffer(pFlag)
     // afterwards, which is what lets a debug readback of the consumed P scale
     // tile run before the AIV is allowed to overwrite it.
+    //
+    // This is the stage-0 form the M2-0 gate kernel uses; the production kernel
+    // calls LoadV / ComputePV with explicit per-stage offsets instead.
     __aicore__ inline void operator()(AscendC::GlobalTensor<ElementData> vGm,
                                       AscendC::GlobalTensor<ElementScale> vScaleGm, Catlass::Arch::FlagID pFlag,
                                       Catlass::Arch::FlagID oFlag)
     {
+        LoadV(vGm, vScaleGm, l1Plan_.vData, l1Plan_.vScale);
+        ComputePV(l1Plan_.vData, l1Plan_.vScale, 0U, ubPlan_.oTmp, pFlag, oFlag);
+    }
+
+    // GM -> L1 for one V tile, into the V L1 stage at vDataOffset / vScaleOffset.
+    //
+    // The trailing PipeBarrier<PIPE_ALL> is REQUIRED, not cosmetic: the L1 -> L0
+    // copies in ComputePV run on MTE1 while this load runs on MTE2, and the
+    // hardware does not track the address dependency between the two. CATLASS's
+    // own FAI MX PV block inserts an explicit MTE2_MTE1 event pair here for
+    // exactly this reason. A full barrier also covers the FIX -> M ordering of
+    // the previous tile's fixpipe, because the next Mmad overwrites the same
+    // L0C buffer. Replacing it with a targeted event pair is a Phase-B perf item.
+    __aicore__ inline void LoadV(AscendC::GlobalTensor<ElementData> vGm, AscendC::GlobalTensor<ElementScale> vScaleGm,
+                                 uint32_t vDataOffset, uint32_t vScaleOffset)
+    {
         // V data: GM RowMajor (kv, dvPad) -> L1 zN. dvPad is the native padded
         // head dim, so the kernel never reads an unpadded Dv stride.
-        CopyGmToL1RowZn{}(RtL1(resource_.l1Buf.template GetBufferByByte<ElementData>(l1Plan_.vData),
+        CopyGmToL1RowZn{}(RtL1(resource_.l1Buf.template GetBufferByByte<ElementData>(vDataOffset),
                                tla::MakeLayout<ElementData, TagZn>(kvTile_, dvPad_)),
                           RtGm(vGm, tla::MakeLayout<ElementData, TagRow>(kvTile_, dvPad_)));
         // V scale: B side, GM RowMajor (kvGroups, dvPad) -> L1 nN. The GM
         // element order is the native [groupPairs][dvPad][2].
-        CopyGmToL1ScaleBRow{}(RtL1(resource_.l1Buf.template GetBufferByByte<ElementScale>(l1Plan_.vScale),
+        CopyGmToL1ScaleBRow{}(RtL1(resource_.l1Buf.template GetBufferByByte<ElementScale>(vScaleOffset),
                                    FaMx::MakeL1ScaleLayoutB(kvGroups_, dvPad_)),
                               RtGm(vScaleGm, tla::MakeMxScaleLayout<ElementScale, TagRow, true>(kvGroups_, dvPad_)));
+        AscendC::PipeBarrier<PIPE_ALL>();
+    }
 
+    // L1 -> L0 -> mmad -> UB for one KV tile. pStage selects the L1P P stage and
+    // oTmpUbOffset the O tmp UB stage.
+    __aicore__ inline void ComputePV(uint32_t vDataOffset, uint32_t vScaleOffset, uint32_t pStage,
+                                     uint32_t oTmpUbOffset, Catlass::Arch::FlagID pFlag, Catlass::Arch::FlagID oFlag)
+    {
         // Wait for the AIV's P. The waiter pipe is MTE1 because the consumer of
         // the L1P slot is the L1 -> L0A load.
         AicWaitCrossCore<PIPE_MTE1>(pFlag);
@@ -70,12 +106,12 @@ class BlockPvMatmulMx {
         // both written by online_softmax_mx.hpp. There is no all-ones seeding
         // anywhere in this block: a P scale that was never written is a bug in
         // the producer, not something the consumer papers over.
-        CopyL1ToL0A{}(l0A, L1PDataTensor(resource_, l1Plan_, qRows_, kvTile_, 0U),
-                      L1PScaleTensor(resource_, l1Plan_, qRows_, kvTile_, 0U));
+        CopyL1ToL0A{}(l0A, L1PDataTensor(resource_, l1Plan_, qRows_, kvTile_, pStage),
+                      L1PScaleTensor(resource_, l1Plan_, qRows_, kvTile_, pStage));
         CopyL1ToL0BFromZn{}(l0B,
-                            RtL1(resource_.l1Buf.template GetBufferByByte<ElementData>(l1Plan_.vData),
+                            RtL1(resource_.l1Buf.template GetBufferByByte<ElementData>(vDataOffset),
                                  tla::MakeLayout<ElementData, TagZn>(kvTile_, dvPad_)),
-                            RtL1(resource_.l1Buf.template GetBufferByByte<ElementScale>(l1Plan_.vScale),
+                            RtL1(resource_.l1Buf.template GetBufferByByte<ElementScale>(vScaleOffset),
                                  FaMx::MakeL1ScaleLayoutB(kvGroups_, dvPad_)));
         AscendC::PipeBarrier<PIPE_ALL>();
 
@@ -85,7 +121,7 @@ class BlockPvMatmulMx {
 
         // The AIV owns the O tmp UB slice.
         AicWaitCrossCore<PIPE_FIX>(oFlag);
-        CopyL0CToUbSplitM{}(RtUb(resource_.ubBuf.template GetBufferByByte<ElementAcc>(ubPlan_.oTmp),
+        CopyL0CToUbSplitM{}(RtUb(resource_.ubBuf.template GetBufferByByte<ElementAcc>(oTmpUbOffset),
                                  tla::MakeLayout<ElementAcc, TagRow>(qRows_, dvPad_)),
                             l0C);
         AicSetCrossCore<PIPE_FIX>(oFlag);

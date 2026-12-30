@@ -139,6 +139,18 @@ BUILD_NPU = get_build_npu()
 # 避免覆盖正常版本（editable 安装下正常 .so 位于 flash_attn_npu/ 目录内）。
 ENABLE_MSSANITIZER = os.getenv("FLASH_ATTN_ENABLE_MSSANITIZER", "FALSE") == "TRUE"
 
+# MXFP8 opt-in build switches (both default OFF, i.e. production):
+#  - FLASH_ATTN_MX_SPIKE=1 compiles the M1 spike launcher (mx_spike_kernel.cpp)
+#    and enables its host entry / pybind symbol. The M2-0 blind review requires
+#    the prototype to stay out of the production .so; tests/catlass_dsl/
+#    mx_spike_probe.py needs it, so it is built on demand only.
+#  - FLASH_ATTN_MX_PSCALE_DUMP=1 compiles the debug-only P-scale-readback
+#    instance (mx_fwd_dump_kernel.cpp) and enables the separate
+#    mx_fwd_pscale_dump operator. Production never links it (design doc 10.5
+#    decision 5: production has no L1 -> UB -> GM P-scale readback).
+MX_SPIKE_ENABLED = os.getenv("FLASH_ATTN_MX_SPIKE", "0") == "1"
+MX_PSCALE_DUMP_ENABLED = os.getenv("FLASH_ATTN_MX_PSCALE_DUMP", "0") == "1"
+
 
 def load_wheel_metadata_module():
     module_path = os.path.join(this_dir, "flash_attn_npu", "_wheel_metadata.py")
@@ -497,6 +509,20 @@ class BishengBuildExt(build_ext):
             # through the Msprof software node instead.
             *(["-DFA_PROFILE_RANGE_API=1"] if cann_version >= parse("9.0.0") else []),
         ]
+        if ext_name == "flash_attn_npu_4_950":
+            # Host-only feature macros for the opt-in MXFP8 entries in
+            # flash_api.cpp. They default to 0 in the sources, so a production
+            # build exposes neither mx_spike_fwd nor mx_fwd_pscale_dump; the
+            # device TUs are switched by their own source files, not here.
+            if MX_SPIKE_ENABLED:
+                host_compile_common.append("-DFA950_MX_SPIKE_ENABLED=1")
+            if MX_PSCALE_DUMP_ENABLED:
+                host_compile_common.append("-DFA950_MX_PSCALE_DUMP_ENABLED=1")
+            if MX_SPIKE_ENABLED or MX_PSCALE_DUMP_ENABLED:
+                print(
+                    f"[mxfp8] {ext_name}: non-production build "
+                    f"(spike={MX_SPIKE_ENABLED}, pscale_dump={MX_PSCALE_DUMP_ENABLED})"
+                )
         if use_ms_static:
             # --cce-enable-sanitizer 开启内存异常检测插桩。不追加 -g。
             device_compile_common += ["--cce-enable-sanitizer"]
@@ -1001,14 +1027,37 @@ src_ascend950_v4 += glob.glob(
     os.path.join(this_dir, "csrc/ascend950/flash_attn_npu_4", "combine_kernel.cpp"), recursive=True
 )
 # M1 native-MXFP8 spike launcher (ASC TU; host TU must not use <<<>>>).
-src_ascend950_v4 += glob.glob(
-    os.path.join(this_dir, "csrc/ascend950/flash_attn_npu_4", "mx_spike_kernel.cpp"), recursive=True
-)
-# M2-0 MXFP8 gate kernel launcher (ASC TU; host TU must not use <<<>>>).
+# M2-0 blind review: the spike is a prototype, not production, so it must not
+# be linked into the production .so. Build it only on demand with
+# FLASH_ATTN_MX_SPIKE=1 (tests/catlass_dsl/mx_spike_probe.py needs it).
+if MX_SPIKE_ENABLED:
+    src_ascend950_v4 += glob.glob(
+        os.path.join(this_dir, "csrc/ascend950/flash_attn_npu_4", "mx_spike_kernel.cpp"),
+        recursive=True,
+    )
+# M2-0 MXFP8 gate kernel launcher (ASC TU; host TU must not use <<<>>>). Kept
+# unconditionally: it is the on-board evidence of the gate and is only reachable
+# through the separate mx_verify_fwd operator.
 src_ascend950_v4 += glob.glob(
     os.path.join(this_dir, "csrc/ascend950/flash_attn_npu_4", "mx_verify_kernel.cpp"),
     recursive=True,
 )
+# M2 Phase-A production native-MXFP8 forward launcher (ASC TU). This is the
+# kernel mha_fwd dispatches to for quantMode == 2; it always instantiates the
+# production instance (no P-scale readback, cross-core flag ids 0..6 only).
+src_ascend950_v4 += glob.glob(
+    os.path.join(this_dir, "csrc/ascend950/flash_attn_npu_4", "mx_fwd_kernel.cpp"),
+    recursive=True,
+)
+# Debug-only P-scale-readback instance of the same kernel. It is NOT part of the
+# production build: it is compiled only with FLASH_ATTN_MX_PSCALE_DUMP=1 and is
+# reachable only through the separate mx_fwd_pscale_dump operator (design doc
+# 10.5 decision 5).
+if MX_PSCALE_DUMP_ENABLED:
+    src_ascend950_v4 += glob.glob(
+        os.path.join(this_dir, "csrc/ascend950/flash_attn_npu_4", "mx_fwd_dump_kernel.cpp"),
+        recursive=True,
+    )
 
 if BUILD_EXTENSIONS:
     if BUILD_VERSION in ("v2", "all") and BUILD_NPU in ("910", "all"):

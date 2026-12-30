@@ -419,10 +419,18 @@ def pad_v_scale_groups(scale, *, seqlen, fill=E8M0_ONE):
     if used >= groups * pair:
         return scale
     result = scale.contiguous().view(torch.uint8).clone()
-    group_index = torch.arange(groups, device=result.device).reshape(-1, 1, 1)
-    pair_index = torch.arange(pair, device=result.device).reshape(1, 1, -1)
-    padding = (group_index * pair + pair_index) >= used
-    result.masked_fill_(padding, fill)
+    # Slot ``p * pair + j`` covers keys ``[32 * slot, 32 * slot + 32)``, so the
+    # padding slots are the trailing key groups plus (when ``used`` is not a
+    # multiple of ``pair``) the trailing slots of one group row. Fill them with
+    # slices instead of ``masked_fill_``: the NPU ``MaskedFill`` kernel has no
+    # DT_UINT8 implementation, while a uint8 slice assignment works on both CPU
+    # and NPU.
+    full_rows, remainder = divmod(used, pair)
+    padding_rows = full_rows + (1 if remainder else 0)
+    if padding_rows < groups:
+        result[..., padding_rows:, :, :] = fill
+    if remainder:
+        result[..., full_rows, :, remainder:] = fill
     return result
 
 

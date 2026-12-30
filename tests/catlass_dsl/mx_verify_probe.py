@@ -27,7 +27,8 @@ the gate kernel walks, runs ``flash_attn_npu_4_950.mx_verify_fwd`` and checks:
 
 ``--special`` selects a named input pattern from the M2 test review (tie /
 spike / constv / outlier) and ``--mask-row`` forces an all-mask Q row, whose
-expected result is out = 0 and LSE = -inf.
+expected result is out = 0 and LSE = +inf (design doc 10.7: the gate kernel
+aligned with BF16 FA4 950 / tensorwise FP8).
 
 The P scale is compared byte exactly and the comparison is NOT relaxed: if a
 group exponent differs, the probe prints the group amax and how far
@@ -340,7 +341,7 @@ def main():
         type=int,
         action="append",
         default=[],
-        help="force this Q row fully masked (repeatable; expected out 0 / LSE -inf)",
+        help="force this Q row fully masked (repeatable; expected out 0 / LSE +inf)",
     )
     parser.add_argument("--device", default="npu:0")
     parser.add_argument("--dump", default=None, help="write the tensors to this .pt file")
@@ -380,6 +381,9 @@ def main():
         dv=dv,
         q_rows=Q_ROWS,
         kv_tile=KV_TILE,
+        # The gate kernel writes +inf for a row with no visible key (design doc
+        # 10.7); the golden's default sentinel is the DSL Flex -inf.
+        zero_denominator_lse=torch.inf,
     )
     golden = gate_reference(
         operands["q"],
@@ -470,6 +474,23 @@ def main():
         print("[probe] lse: check_quantized_lse PASSED")
     except AssertionError as error:
         failures.append(f"lse: {error}")
+
+    # An explicitly forced all-mask row states the empty-row contract on its own
+    # (design doc 10.7): out == 0 and LSE == +inf, not the DSL Flex -inf.
+    for row in args.mask_row:
+        row_out = out[row]
+        row_lse = lse[row]
+        row_ok = bool((row_out == 0).all()) and bool(torch.isposinf(row_lse).all())
+        print(
+            f"[probe] mask_row={row}: out_all_zero={bool((row_out == 0).all())} "
+            f"lse_posinf={int(torch.isposinf(row_lse).sum())}/{row_lse.numel()} "
+            f"lse_neginf={int(torch.isneginf(row_lse).sum())}"
+        )
+        if not row_ok:
+            failures.append(
+                f"mask_row {row}: expected out 0 and LSE +inf, got out={row_out.tolist()} "
+                f"lse={row_lse.tolist()}"
+            )
 
     # The central gate claim: the L1P P-scale bytes the AIC consumed.
     kv_groups = KV_TILE // GROUP

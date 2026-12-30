@@ -59,22 +59,26 @@ def fwd_kernel(dtype_key: str, layout: tuple) -> Kernel:
 
 
 def mxfp8_placeholder() -> Kernel:
-    """Native MXFP8 dispatch placeholder (M1 spike).
+    """Native MXFP8 dispatch contract TU (no kernel instantiation).
 
-    T1 wires the shared include root (csrc/ascend950/common) and the
-    quantMode == 2 launch contract, but no MX kernel instance exists yet, so
-    this TU instantiates nothing. It still has to compile: it is the build-time
-    proof that the shared MX layout contract parses under the device toolchain,
-    and that the MX fields of FwdLaunchArgs agree across both frontends.
+    The production MX kernel lives in its own ASC TU (mx_fwd_kernel.cpp): design
+    doc 10.5 decision 3 gives MX a different QK orientation (A = Q / B = K) than
+    the FAInfer pipeline, so it cannot be an instantiation of launch_fwd_impl.
+    launch_fwd_dispatch() therefore routes quantMode == 2 to
+    FaMxFwd::mx_fwd_launch() instead of a BF16/FP8 kernel.
+
+    This TU still has to compile: it is the build-time proof that the shared MX
+    layout contract parses under the device toolchain, that the MX fields of
+    FwdLaunchArgs agree across both frontends, and that the production MX launch
+    ABI is the pinned 224-byte POD with production-only cross-core flag ids.
     """
     content = (
-        PRELUDE + "// v4 (950) native MXFP8 dispatch placeholder (M1 spike).\n"
+        PRELUDE + "// v4 (950) native MXFP8 dispatch contract TU.\n"
         "//\n"
-        "// The shared include root and the quantMode == 2 launch contract are wired,\n"
-        "// but no MX kernel instance exists yet. launch_fwd_dispatch() rejects\n"
-        "// quantMode == 2, so an MX request fails loudly instead of silently running\n"
-        "// a BF16/FP8 kernel.\n\n"
+        "// The production MX kernel has its own ASC TU (mx_fwd_kernel.cpp); this TU\n"
+        "// instantiates nothing and only pins the shared contract.\n\n"
         + '#include "fwd_dispatch.hpp"\n'
+        + '#include "mxfp8/mx_l1_plan.hpp"\n'
         + '#include "mxfp8/mx_layout.hpp"\n\n'
         + "namespace {\n"
         + "// Pin the shared contract in this TU: a change to the L1 scale block\n"
@@ -82,6 +86,12 @@ def mxfp8_placeholder() -> Kernel:
         + 'static_assert(FaMx::L1ScaleTileBytesA(128, 4) == 512, "Q/K scale tile, D=128");\n'
         + 'static_assert(FaMx::L1ScaleTileBytesB(4, 128) == 512, "V scale tile, KV=128 D=128");\n'
         + 'static_assert(FaMx::ScaleRowBytes(80) == 4, "D=80 pads to four scale groups");\n'
+        + "// Production MX launch ABI and cross-core flag-id budget (design doc 10.5\n"
+        + "// decision 4): ids 0..6 only, id 7 is the debug-only readback.\n"
+        + 'static_assert(sizeof(FaMxFwd::MxFwdArgs) == 224, "production MX launch ABI");\n'
+        + 'static_assert(fa950_mx_plan::kProductionFlagIdMax == 6U, "production flag ids 0..6");\n'
+        + "static_assert(fa950_mx_plan::kProductionFlagIdMax < fa950_mx_plan::kFlagIdDebugReadback,\n"
+        + '              "production never reaches the debug readback id");\n'
         + "} // namespace\n"
     )
     return Kernel(

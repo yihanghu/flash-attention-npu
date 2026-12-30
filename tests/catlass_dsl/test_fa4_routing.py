@@ -94,6 +94,14 @@ def test_optional_scales_signature_and_forwarding(monkeypatch, entry):
     scales_parameter = parameters.pop("scales")
     assert scales_parameter.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
     assert scales_parameter.default is None
+    # The native Ascend 950 MXFP8 route appends three optional E8M0 scale
+    # keywords after ``scales`` (design doc 10.2 / 10.5). They must stay
+    # optional, and the positional order of the pre-existing parameters must be
+    # unchanged, so they are removed here before the positional call below.
+    for name in ("mx_scale_q", "mx_scale_k", "mx_scale_v"):
+        parameter = parameters.pop(name)
+        assert parameter.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+        assert parameter.default is None
     assert not hasattr(fa4, f"{entry.__name__}_with_quant")
 
     backend = Mock(return_value=object())

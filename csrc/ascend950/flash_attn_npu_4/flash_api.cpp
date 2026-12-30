@@ -22,9 +22,24 @@
 // flash_api.cpp is a host TU and must not use ASC launch syntax.
 #include "aicpu_launch.hpp"
 
+// Opt-in MXFP8 build switches. Both default to 0, so a production build exposes
+// neither the M1 spike nor the debug P-scale readback (setup.py passes the
+// matching -D to THIS host toolchain only, from FLASH_ATTN_MX_SPIKE=1 /
+// FLASH_ATTN_MX_PSCALE_DUMP=1).
+#ifndef FA950_MX_SPIKE_ENABLED
+#define FA950_MX_SPIKE_ENABLED 0
+#endif
+#ifndef FA950_MX_PSCALE_DUMP_ENABLED
+#define FA950_MX_PSCALE_DUMP_ENABLED 0
+#endif
+
 // M1 native-MXFP8 spike: the kernels live in mx_spike_kernel.cpp (ASC TU) and
-// only the POD launch ABI is shared with this host TU.
+// only the POD launch ABI is shared with this host TU. The M2-0 blind review
+// requires the prototype to stay out of the production .so, so both the include
+// and the operator below are gated on FA950_MX_SPIKE_ENABLED.
+#if FA950_MX_SPIKE_ENABLED
 #include "mxfp8/mx_spike_args.hpp"
+#endif
 
 // M2-0 gate kernel: same split, the fused AIC/AIV kernel lives in
 // mx_verify_kernel.cpp (ASC TU).
@@ -354,6 +369,7 @@ std::vector<at::Tensor> mha_combine(at::Tensor out_partial, at::Tensor lse_parti
     return {out, lse_out};
 }
 
+#if FA950_MX_SPIKE_ENABLED
 // M1 native-MXFP8 spike (design doc 7.2). Debug entry: it runs the single-tile
 // prototype chain of csrc/ascend950/common/mxfp8/mx_spike.hpp on already padded
 // buffers and returns the FP32 result, the LSE and the device-written P / P
@@ -436,6 +452,7 @@ std::vector<at::Tensor> mx_spike_fwd(at::Tensor q, at::Tensor q_scale, at::Tenso
     return {out.narrow(0, 0, sq).narrow(1, 0, dv).contiguous(), lse.narrow(0, 0, sq).select(1, 0).contiguous(), p,
             p_scale};
 }
+#endif // FA950_MX_SPIKE_ENABLED
 
 // M2-0 gate kernel (design doc 10.3). Debug entry: it runs the fused AIC/AIV
 // verification kernel of csrc/ascend950/common/mxfp8/mx_verify.hpp on already
@@ -526,6 +543,26 @@ std::vector<at::Tensor> mx_verify_fwd(at::Tensor q, at::Tensor q_scale, at::Tens
     return {out.narrow(0, 0, sq).narrow(1, 0, dv).contiguous(), lse.narrow(0, 0, sq).contiguous(), readback};
 }
 
+#if FA950_MX_PSCALE_DUMP_ENABLED
+// Debug-only DFX operator (design doc 10.5 decision 5): the production MX
+// pipeline plus the byte-level L1 -> UB -> GM readback of the consumed L1P
+// P-scale tile on cross-core flag id 7. It is compiled only in a
+// FLASH_ATTN_MX_PSCALE_DUMP=1 build and is never reachable through mha_fwd, so
+// production keeps exactly one MX kernel instance: the one without readback.
+std::vector<at::Tensor> mx_fwd_pscale_dump(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> out_,
+                                           std::optional<at::Tensor> cu_seqlens_k_,
+                                           std::optional<at::Tensor> seqused_k_, std::optional<float> softmax_scale_,
+                                           bool is_causal, int64_t window_size_left, int64_t window_size_right,
+                                           float softcap, int64_t num_splits, bool return_lse, int64_t layout,
+                                           at::Tensor mx_scale_q, at::Tensor mx_scale_k, at::Tensor mx_scale_v)
+{
+    return FaMxFwd::mx_fwd_pscale_dump_host(q, k, v, out_, std::nullopt, cu_seqlens_k_, std::nullopt, seqused_k_,
+                                            std::nullopt, std::nullopt, std::nullopt, softmax_scale_, is_causal,
+                                            window_size_left, window_size_right, softcap, num_splits, return_lse,
+                                            std::nullopt, layout, false, mx_scale_q, mx_scale_k, mx_scale_v);
+}
+#endif // FA950_MX_PSCALE_DUMP_ENABLED
+
 PYBIND11_MODULE(flash_attn_npu_4_950, m)
 {
     fa_profile::RegisterProfilingCallback();
@@ -552,12 +589,25 @@ PYBIND11_MODULE(flash_attn_npu_4_950, m)
           py::arg("lse_partial"), py::arg("out") = py::none(), py::arg("out_dtype") = py::none(),
           py::arg("cu_seqlens") = py::none(), py::arg("seqused") = py::none(),
           py::arg("virtual_batch_idx") = py::none(), py::arg("return_lse") = true);
-    // M1 native-MXFP8 spike debug entry (design doc 7.2); not a public API.
+    // M1 native-MXFP8 spike debug entry (design doc 7.2); not a public API and
+    // absent from a production build.
+#if FA950_MX_SPIKE_ENABLED
     m.def("mx_spike_fwd", &mx_spike_fwd, "M1 native-MXFP8 spike (padded single-tile prototype)", py::arg("q"),
           py::arg("q_scale"), py::arg("k"), py::arg("k_scale"), py::arg("v"), py::arg("v_scale"), py::arg("mask"),
           py::arg("softmax_scale"), py::arg("sq"), py::arg("skv"), py::arg("dqk"), py::arg("dv"));
+#endif
     // M2-0 gate kernel debug entry (design doc 10.3); not a public API.
     m.def("mx_verify_fwd", &mx_verify_fwd, "M2-0 MXFP8 gate kernel (fused AIC/AIV, no P GM transit)", py::arg("q"),
           py::arg("q_scale"), py::arg("k"), py::arg("k_scale"), py::arg("v"), py::arg("v_scale"), py::arg("mask"),
           py::arg("softmax_scale"), py::arg("softcap"), py::arg("sq"), py::arg("skv"), py::arg("dqk"), py::arg("dv"));
+#if FA950_MX_PSCALE_DUMP_ENABLED
+    // Debug-only P-scale readback of the production MX pipeline; never reachable
+    // through mha_fwd and absent from a production build.
+    m.def("mx_fwd_pscale_dump", &mx_fwd_pscale_dump, "Debug-only MXFP8 forward with L1P P-scale readback", py::arg("q"),
+          py::arg("k"), py::arg("v"), py::arg("out") = py::none(), py::arg("cu_seqlens_k") = py::none(),
+          py::arg("seqused_k") = py::none(), py::arg("softmax_scale") = py::none(), py::arg("causal") = false,
+          py::arg("window_size_left") = -1, py::arg("window_size_right") = -1, py::arg("softcap") = 0.0,
+          py::arg("num_splits") = 0, py::arg("return_lse") = true, py::arg("layout") = 1, py::arg("mx_scale_q"),
+          py::arg("mx_scale_k"), py::arg("mx_scale_v"));
+#endif
 }

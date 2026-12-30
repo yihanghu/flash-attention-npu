@@ -118,11 +118,12 @@ void launch_fwd_impl(const FwdLaunchArgs& a)
 [[gnu::used]] inline void launch_fwd_dispatch(const FwdLaunchArgs& a)
 {
     if (a.quant_mode == kQuantModeMxFp8) {
-        // The MX scale pointers are wired through FwdLaunchArgs, but no native
-        // MX kernel instance exists yet. Trap instead of falling through to the
-        // BF16/FP8 kernels below; the host entry rejects MX before reaching
-        // here, so this is the last-resort guard against a silent non-MX launch.
-        __builtin_trap();
+        // Production native-MXFP8 kernel (mx_fwd_kernel.cpp, MxFwdBody<false>):
+        // no P-scale readback and cross-core flag ids 0..6 only (design doc 10.5
+        // decisions 4 and 5). The whole argument set lives in a.mx_args, so this
+        // branch never falls through to the BF16 / tensorwise FP8 kernels below.
+        FaMxFwd::mx_fwd_launch(a.mx_args, reinterpret_cast<void*>(a.stream));
+        return;
     }
     if (a.quant_mode == kQuantModeTensorwiseFp8) {
         if (a.layout == Format::TND) {
