@@ -29,12 +29,16 @@ from flash_attn_npu_4 import (  # noqa: E402
     get_scheduler_metadata,
 )
 from flash_attn_npu_4 import flash_attn_npu_interface_950 as fa  # noqa: E402
-from tests.catlass_dsl.mxfp8_reference import check_quantized_lse  # noqa: E402
+from tests.catlass_dsl.mxfp8_reference import (  # noqa: E402
+    check_quantized_lse,
+    decoded_inputs,
+)
 from tests.catlass_dsl.test_utils import check  # noqa: E402
 from tests.common.mxfp8_native_utils import (  # noqa: E402
     assert_matches_golden,
     compact_tnd_case,
     crafted_case,
+    default_scale,
     golden,
     native_case,
     paged_cache,
@@ -2447,6 +2451,55 @@ def test_native_mx_flashdecode_eligibility_and_explicit_splits(device):
     assert torch.equal(out_a, out_1) and torch.equal(lse_a, lse_1)
     assert_matches_golden(case2, out_a, lse_a)
     assert_matches_golden(case2, out_2, lse_2)
+
+
+def test_native_mx_flashdecode_matches_bf16_on_decoded_inputs(device):
+    """Decoded MX operands fed to BF16 FlashDecode agree with the MX result."""
+    case = native_case(q_lengths=(16,), k_lengths=(2048,), q_heads=8, kv_heads=2, seed=42)
+    mx_out, mx_lse = run_dense(case, device, num_splits=0)
+    q, k, v = (t.to(device) for t in decoded_inputs(case, dtype=torch.bfloat16))
+    bf16_out, bf16_lse = flash_attn_func(
+        q,
+        k,
+        v,
+        softmax_scale=default_scale(case),
+        return_lse=True,
+        num_splits=0,
+    )
+    torch.npu.synchronize()
+    assert bf16_out.shape == mx_out.shape and bf16_out.dtype == torch.bfloat16
+    assert bf16_lse.shape == mx_lse.shape and bf16_lse.dtype == torch.float32
+    check(mx_out.cpu(), bf16_out.cpu())
+    torch.testing.assert_close(mx_lse.cpu(), bf16_lse.cpu(), atol=1e-3, rtol=1e-3)
+
+
+def test_native_mx_flashdecode_explicit_split_cap_and_limit(device):
+    core_num = _mx_cube_core_num()
+    case = native_case(q_lengths=(16,), k_lengths=(2048,), q_heads=8, kv_heads=2, seed=42)
+    out4, lse4 = run_dense(case, device, num_splits=4)
+    torch.npu.synchronize()
+    assert_matches_golden(case, out4, lse4)
+    if core_num >= 32:
+        # baseNum = 8, so partialCap = 128 // 8 = 16; an explicit 32-split
+        # request is accepted (<= blockDim) and clamped to partialCap.
+        out16, lse16 = run_dense(case, device, num_splits=16)
+        out32, lse32 = run_dense(case, device, num_splits=32)
+        torch.npu.synchronize()
+        assert torch.equal(out32, out16) and torch.equal(lse32, lse16)
+        assert_matches_golden(case, out32, lse32)
+    q, k, v = (t.to(device) for t in case["qkv"])
+    qs, ks, vs = public_scales(case, device)
+    with pytest.raises(RuntimeError, match=r"requires num_splits in \[0, "):
+        flash_attn_func(
+            q,
+            k,
+            v,
+            mx_scale_q=qs,
+            mx_scale_k=ks,
+            mx_scale_v=vs,
+            return_lse=True,
+            num_splits=core_num + 1,
+        )
 
 
 def test_native_mx_flashdecode_all_masked_batch(device):
