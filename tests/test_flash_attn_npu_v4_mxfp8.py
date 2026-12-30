@@ -23,6 +23,7 @@ if not torch_npu.npu.is_available() or "Ascend950" not in torch_npu.npu.get_devi
 
 from flash_attn_npu_4 import (  # noqa: E402
     BlockScales,
+    flash_attn_combine,
     flash_attn_func,
     flash_attn_varlen_func,
     get_scheduler_metadata,
@@ -1185,16 +1186,14 @@ def test_host_rejects_cross_mode_scheduler_metadata_during_capture(device):
     torch.npu.synchronize()
 
 
-# ── Phase-A gaps ────────────────────────────────────────────────────────────
+# ── B3: scheduler metadata, provenance, capture and compile ─────────────────
 
 
-def test_native_mx_rejects_scheduler_metadata(device):
+def _mx_dense_metadata_operands(device):
     case = native_case(q_lengths=(65,), k_lengths=(129,), q_heads=4, kv_heads=2, seed=42)
-    query, key, value = (t.to(device) for t in case["qkv"])
+    q, k, v = (t.to(device) for t in case["qkv"])
     qs, ks, vs = public_scales(case, device)
     seqused = torch.full((1,), 129, dtype=torch.int32, device=device)
-    # Built for quantMode=2 so the cross-mode guard passes and the MX host's own
-    # Phase-B rejection is the one under test.
     metadata = get_scheduler_metadata(
         max_seqlen_q=65,
         max_seqlen_k=129,
@@ -1205,18 +1204,353 @@ def test_native_mx_rejects_scheduler_metadata(device):
         seqused_k=seqused,
         quant_mode=2,
     )
-    with pytest.raises(RuntimeError, match="Phase B"):
-        flash_attn_varlen_func(
-            query,
-            key,
-            value,
+    common = dict(
+        seqused_k=seqused,
+        max_seqlen_k=129,
+        mx_scale_q=qs,
+        mx_scale_k=ks,
+        mx_scale_v=vs,
+        return_lse=True,
+    )
+    return case, q, k, v, qs, ks, vs, seqused, metadata, common
+
+
+def test_native_mx_supplied_and_auto_scheduler_metadata_match_golden(device):
+    case, q, k, v, qs, ks, vs, seqused, metadata, common = _mx_dense_metadata_operands(device)
+    out_meta, lse_meta = flash_attn_varlen_func(q, k, v, scheduler_metadata=metadata, **common)
+    out_dis, lse_dis = flash_attn_varlen_func(q, k, v, disable_scheduler_metadata=True, **common)
+    out_auto, lse_auto = flash_attn_varlen_func(q, k, v, **common)
+    torch.npu.synchronize()
+    assert torch.equal(out_meta, out_dis) and torch.equal(lse_meta, lse_dis)
+    assert torch.equal(out_auto, out_dis) and torch.equal(lse_auto, lse_dis)
+    assert_matches_golden(case, out_meta, lse_meta)
+
+
+def test_native_mx_explicit_build_scheduler_metadata_and_conflict(device):
+    case, q, k, v, qs, ks, vs, seqused, metadata, common = _mx_dense_metadata_operands(device)
+    out_build, lse_build = fa._flash_attn_forward(
+        q,
+        k,
+        v,
+        max_seqlen_k=129,
+        seqused_k=seqused,
+        return_lse=True,
+        layout=fa._LAYOUT_BSND,
+        mx_scale_q=qs,
+        mx_scale_k=ks,
+        mx_scale_v=vs,
+        build_scheduler_metadata=True,
+    )
+    out_dis, lse_dis = flash_attn_varlen_func(q, k, v, disable_scheduler_metadata=True, **common)
+    torch.npu.synchronize()
+    assert torch.equal(out_build, out_dis) and torch.equal(lse_build, lse_dis)
+    with pytest.raises(
+        RuntimeError, match="cannot request both automatic and supplied scheduler metadata"
+    ):
+        fa._flash_attn_forward(
+            q,
+            k,
+            v,
+            max_seqlen_k=129,
             seqused_k=seqused,
+            return_lse=True,
+            layout=fa._LAYOUT_BSND,
+            mx_scale_q=qs,
+            mx_scale_k=ks,
+            mx_scale_v=vs,
             scheduler_metadata=metadata,
+            build_scheduler_metadata=True,
+        )
+
+
+def test_native_mx_tnd_and_paged_supplied_scheduler_metadata_match(device):
+    case = tnd_case(q_lengths=(17, 33), k_lengths=(65, 129), q_heads=4, kv_heads=2, seed=42)
+    cu_q = case["kwargs"]["cu_seqlens_q"].to(device)
+    cu_k = case["kwargs"]["cu_seqlens_k"].to(device)
+    metadata = get_scheduler_metadata(
+        max_seqlen_q=33,
+        max_seqlen_k=129,
+        nheads=4,
+        nheads_kv=2,
+        headdim=128,
+        num_splits=0,
+        cu_seqlens_q=cu_q,
+        cu_seqlens_k=cu_k,
+        quant_mode=2,
+    )
+    out_meta, lse_meta = run_tnd(case, device, scheduler_metadata=metadata)
+    out_dis, lse_dis = run_tnd(case, device, disable_scheduler_metadata=True)
+    torch.npu.synchronize()
+    assert torch.equal(out_meta, out_dis) and torch.equal(lse_meta, lse_dis)
+    assert_matches_golden(case, out_meta, lse_meta)
+
+    paged_case = native_case(q_lengths=(65,), k_lengths=(129,), q_heads=4, kv_heads=2, seed=42)
+    paged_q = paged_case["qkv"][0].to(device)
+    k_cache, v_cache, table, capacity = paged_cache(paged_case, device, page_size=128)
+    qs, ks, vs = padded_scales(paged_case, device, capacity)
+    seqused = torch.full((1,), 129, dtype=torch.int32, device=device)
+    paged_meta = get_scheduler_metadata(
+        max_seqlen_q=65,
+        max_seqlen_k=129,
+        nheads=4,
+        nheads_kv=2,
+        headdim=128,
+        num_splits=0,
+        seqused_k=seqused,
+        quant_mode=2,
+    )
+    common = dict(
+        page_table=table,
+        seqused_k=seqused,
+        max_seqlen_k=129,
+        mx_scale_q=qs,
+        mx_scale_k=ks,
+        mx_scale_v=vs,
+        return_lse=True,
+    )
+    out_pm, lse_pm = flash_attn_varlen_func(
+        paged_q, k_cache, v_cache, scheduler_metadata=paged_meta, **common
+    )
+    out_pd, lse_pd = flash_attn_varlen_func(
+        paged_q, k_cache, v_cache, disable_scheduler_metadata=True, **common
+    )
+    torch.npu.synchronize()
+    assert torch.equal(out_pm, out_pd) and torch.equal(lse_pm, lse_pd)
+    assert_matches_golden(paged_case, out_pm, lse_pm)
+
+
+def test_native_mx_scheduler_metadata_validation_and_cross_mode(device):
+    case, q, k, v, qs, ks, vs, seqused, metadata, common = _mx_dense_metadata_operands(device)
+    bf16_meta = get_scheduler_metadata(
+        max_seqlen_q=65,
+        max_seqlen_k=129,
+        nheads=4,
+        nheads_kv=2,
+        headdim=128,
+        num_splits=0,
+        seqused_k=seqused,
+        quant_mode=0,
+    )
+    with pytest.raises(RuntimeError, match="contiguous NPU byte tensor"):
+        flash_attn_varlen_func(
+            q,
+            k,
+            v,
+            scheduler_metadata=torch.zeros(5976, dtype=torch.uint8),
+            **common,
+        )
+    with pytest.raises(RuntimeError, match="contiguous NPU byte tensor"):
+        flash_attn_varlen_func(
+            q,
+            k,
+            v,
+            scheduler_metadata=torch.zeros(5976, dtype=torch.int8, device=device),
+            **common,
+        )
+    strided = torch.zeros(5976 * 2, dtype=torch.uint8, device=device)[::2]
+    with pytest.raises(RuntimeError, match="contiguous NPU byte tensor"):
+        flash_attn_varlen_func(q, k, v, scheduler_metadata=strided, **common)
+    with pytest.raises(RuntimeError, match="incompatible mask/layout size"):
+        flash_attn_varlen_func(
+            q,
+            k,
+            v,
+            scheduler_metadata=torch.zeros(10, dtype=torch.uint8, device=device),
+            **common,
+        )
+    with pytest.raises(RuntimeError, match="quantMode=0"):
+        flash_attn_varlen_func(q, k, v, scheduler_metadata=bf16_meta, **common)
+    with pytest.raises(RuntimeError, match="quantMode=0"):
+        flash_attn_varlen_func(q, k, v, scheduler_metadata=bf16_meta.clone(), **common)
+    out_clone, lse_clone = flash_attn_varlen_func(
+        q, k, v, scheduler_metadata=metadata.clone(), **common
+    )
+    out_dis, lse_dis = flash_attn_varlen_func(q, k, v, disable_scheduler_metadata=True, **common)
+    torch.npu.synchronize()
+    assert torch.equal(out_clone, out_dis) and torch.equal(lse_clone, lse_dis)
+    with pytest.raises(RuntimeError, match="unsupported quantization mode"):
+        get_scheduler_metadata(
+            max_seqlen_q=65,
+            max_seqlen_k=129,
+            nheads=4,
+            nheads_kv=2,
+            headdim=128,
+            num_splits=0,
+            seqused_k=seqused,
+            quant_mode=3,
+        )
+
+
+def test_native_mx_capture_scheduler_metadata_provenance(device):
+    case, q, k, v, qs, ks, vs, seqused, metadata, common = _mx_dense_metadata_operands(device)
+    bf16_meta = get_scheduler_metadata(
+        max_seqlen_q=65,
+        max_seqlen_k=129,
+        nheads=4,
+        nheads_kv=2,
+        headdim=128,
+        num_splits=0,
+        seqused_k=seqused,
+        quant_mode=0,
+    )
+    torch.npu.synchronize()
+    with pytest.raises(RuntimeError, match="was not produced by get_scheduler_metadata"):
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            flash_attn_varlen_func(q, k, v, scheduler_metadata=metadata.clone(), **common)
+    torch.npu.synchronize()
+    with pytest.raises(RuntimeError, match="quantMode=0"):
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            flash_attn_varlen_func(q, k, v, scheduler_metadata=bf16_meta, **common)
+    torch.npu.synchronize()
+    out_eager, lse_eager = flash_attn_varlen_func(q, k, v, scheduler_metadata=metadata, **common)
+    torch.npu.synchronize()
+    graph_ok = torch.npu.NPUGraph()
+    with torch.npu.graph(graph_ok):
+        out_graph, lse_graph = flash_attn_varlen_func(
+            q, k, v, scheduler_metadata=metadata, **common
+        )
+    graph_ok.replay()
+    torch.npu.synchronize()
+    assert torch.equal(out_graph, out_eager)
+    assert torch.equal(lse_graph, lse_eager)
+
+
+def test_native_mx_capture_auto_metadata_dense_matches_eager_and_golden(device):
+    case = native_case(q_lengths=(65,), k_lengths=(129,), q_heads=4, kv_heads=2, seed=42)
+    q, k, v = (t.to(device) for t in case["qkv"])
+    qs, ks, vs = public_scales(case, device)
+    seqused = torch.full((1,), 129, dtype=torch.int32, device=device)
+
+    def run():
+        return flash_attn_varlen_func(
+            q,
+            k,
+            v,
+            seqused_k=seqused,
+            max_seqlen_k=None,
             mx_scale_q=qs,
             mx_scale_k=ks,
             mx_scale_v=vs,
             return_lse=True,
         )
+
+    out_eager, lse_eager = run()
+    torch.npu.synchronize()
+    assert_matches_golden(case, out_eager, lse_eager)
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        out_graph, lse_graph = run()
+    graph.replay()
+    torch.npu.synchronize()
+    assert torch.equal(out_graph, out_eager)
+    assert torch.equal(lse_graph, lse_eager)
+
+
+def test_native_mx_capture_auto_metadata_tnd_matches_eager_and_golden(device):
+    case = tnd_case(q_lengths=(17, 33), k_lengths=(65, 129), q_heads=4, kv_heads=2, seed=42)
+    q, k, v = (t.to(device) for t in case["qkv"])
+    qs, ks, vs = public_scales(case, device)
+    cu_q = case["kwargs"]["cu_seqlens_q"].to(device)
+    cu_k = case["kwargs"]["cu_seqlens_k"].to(device)
+
+    def run():
+        return flash_attn_varlen_func(
+            q,
+            k,
+            v,
+            cu_seqlens_q=cu_q,
+            cu_seqlens_k=cu_k,
+            max_seqlen_q=33,
+            max_seqlen_k=None,
+            mx_scale_q=qs,
+            mx_scale_k=ks,
+            mx_scale_v=vs,
+            return_lse=True,
+        )
+
+    out_eager, lse_eager = run()
+    torch.npu.synchronize()
+    assert_matches_golden(case, out_eager, lse_eager)
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        out_graph, lse_graph = run()
+    graph.replay()
+    torch.npu.synchronize()
+    assert torch.equal(out_graph, out_eager)
+    assert torch.equal(lse_graph, lse_eager)
+
+
+def test_native_mx_capture_auto_metadata_paged_matches_eager_and_golden(device):
+    case = native_case(q_lengths=(16,), k_lengths=(129,), q_heads=4, kv_heads=2, seed=42)
+    q = case["qkv"][0].to(device)
+    k_cache, v_cache, table, capacity = paged_cache(case, device, page_size=128)
+    qs, ks, vs = padded_scales(case, device, capacity)
+    seqused = torch.full((1,), 129, dtype=torch.int32, device=device)
+
+    def run():
+        return flash_attn_varlen_func(
+            q,
+            k_cache,
+            v_cache,
+            page_table=table,
+            seqused_k=seqused,
+            max_seqlen_q=16,
+            max_seqlen_k=None,
+            mx_scale_q=qs,
+            mx_scale_k=ks,
+            mx_scale_v=vs,
+            return_lse=True,
+        )
+
+    out_eager, lse_eager = run()
+    torch.npu.synchronize()
+    assert_matches_golden(case, out_eager, lse_eager)
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        out_graph, lse_graph = run()
+    graph.replay()
+    torch.npu.synchronize()
+    assert torch.equal(out_graph, out_eager)
+    assert torch.equal(lse_graph, lse_eager)
+
+
+def test_native_mx_torch_compile_matches_eager(device):
+    case = tnd_case(q_lengths=(17, 33), k_lengths=(65, 129), q_heads=4, kv_heads=2, seed=42)
+    q, k, v = (t.to(device) for t in case["qkv"])
+    qs, ks, vs = public_scales(case, device)
+    cu_q = case["kwargs"]["cu_seqlens_q"].to(device)
+    cu_k = case["kwargs"]["cu_seqlens_k"].to(device)
+
+    # Use the interface module entry so the test harness's timing wrapper (which
+    # reads time.perf_counter) is not inside the compiled graph.
+    def fn(q, k, v, qs, ks, vs, cu_q, cu_k):
+        return fa.flash_attn_varlen_func(
+            q,
+            k,
+            v,
+            cu_seqlens_q=cu_q,
+            cu_seqlens_k=cu_k,
+            max_seqlen_q=33,
+            max_seqlen_k=129,
+            mx_scale_q=qs,
+            mx_scale_k=ks,
+            mx_scale_v=vs,
+            return_lse=True,
+        )
+
+    out_eager, lse_eager = fn(q, k, v, qs, ks, vs, cu_q, cu_k)
+    torch.npu.synchronize()
+    compiled = torch.compile(fn, backend="aot_eager", fullgraph=True, dynamic=False)
+    out_compiled, lse_compiled = compiled(q, k, v, qs, ks, vs, cu_q, cu_k)
+    torch.npu.synchronize()
+    assert torch.equal(out_compiled, out_eager)
+    assert torch.equal(lse_compiled, lse_eager)
+    assert_matches_golden(case, out_compiled, lse_compiled)
+
+
+# ── Phase-A gaps ────────────────────────────────────────────────────────────
 
 
 def test_native_mx_rejects_unsupported_head_dim(device):
@@ -1664,8 +1998,8 @@ def test_native_mx_keeps_bf16_v4_rejections(device):
 # names: an empty KV, causal sq > skv, a sliding window that is empty for the
 # top rows, and a batch whose KV length is 0 while its neighbour is live.
 #
-# TND zero-length sequences stay out of scope: design doc 10.6 assigns the packed
-# zero-length query to Phase B / M3.
+# TND zero-length sequences are covered by the B1 packed-query tests above;
+# design doc 10.6 keeps that packed contract aligned with BF16.
 
 EMPTY_ROW_SCENARIOS = [
     dict(
@@ -2045,3 +2379,307 @@ def test_native_mx_empty_query_still_rejects_zero_batch(device):
             mx_scale_k=ks,
             mx_scale_v=vs,
         )
+
+
+# ── B4: MX FlashDecode, TND partials and combine contract ───────────────────
+
+
+def _mx_cube_core_num():
+    return torch_npu.npu.get_device_properties(torch_npu.npu.current_device()).cube_core_num
+
+
+def test_native_mx_flashdecode_auto_explicit_and_determinism(device):
+    core_num = _mx_cube_core_num()
+    case = native_case(q_lengths=(16,), k_lengths=(2048,), q_heads=8, kv_heads=2, seed=42)
+    out_auto, lse_auto = run_dense(case, device, num_splits=0)
+    out_e1, lse_e1 = run_dense(case, device, num_splits=1)
+    out_e2, lse_e2 = run_dense(case, device, num_splits=2)
+    out_e2b, lse_e2b = run_dense(case, device, num_splits=2)
+    out_e3, lse_e3 = run_dense(case, device, num_splits=3)
+    torch.npu.synchronize()
+    if core_num >= 32:
+        assert torch.equal(out_auto, out_e2)
+        assert torch.equal(lse_auto, lse_e2)
+    else:
+        assert torch.equal(out_auto, out_e1)
+        assert torch.equal(lse_auto, lse_e1)
+    assert torch.equal(out_e2, out_e2b)
+    assert torch.equal(lse_e2, lse_e2b)
+    assert_matches_golden(case, out_auto, lse_auto)
+    assert_matches_golden(case, out_e3, lse_e3)
+
+    q, k, v = (t.to(device) for t in case["qkv"])
+    qs, ks, vs = public_scales(case, device)
+    out_nl = flash_attn_func(
+        q,
+        k,
+        v,
+        mx_scale_q=qs,
+        mx_scale_k=ks,
+        mx_scale_v=vs,
+        return_lse=False,
+        num_splits=2,
+    )
+    torch.npu.synchronize()
+    assert isinstance(out_nl, torch.Tensor)
+    assert torch.equal(out_nl, out_e2)
+
+
+def test_native_mx_flashdecode_eligibility_and_explicit_splits(device):
+    # q > 16 is outside the FlashDecode shape gate: auto stays non-FD and an
+    # explicit split falls back to the same non-FD result.
+    case = native_case(q_lengths=(65,), k_lengths=(513,), q_heads=8, kv_heads=2, seed=42)
+    out_auto, lse_auto = run_dense(case, device, num_splits=0)
+    out_e1, lse_e1 = run_dense(case, device, num_splits=1)
+    out_e2, lse_e2 = run_dense(case, device, num_splits=2)
+    torch.npu.synchronize()
+    assert torch.equal(out_auto, out_e1) and torch.equal(lse_auto, lse_e1)
+    assert torch.equal(out_auto, out_e2) and torch.equal(lse_auto, lse_e2)
+    assert_matches_golden(case, out_auto, lse_auto)
+
+    # 13 KV tiles is below the auto-FD minimum of 16 tiles, so auto stays at 1
+    # while an explicit split still runs the FlashDecode path.
+    case2 = native_case(q_lengths=(16,), k_lengths=(1537,), q_heads=8, kv_heads=2, seed=42)
+    out_a, lse_a = run_dense(case2, device, num_splits=0)
+    out_1, lse_1 = run_dense(case2, device, num_splits=1)
+    out_2, lse_2 = run_dense(case2, device, num_splits=2)
+    torch.npu.synchronize()
+    assert torch.equal(out_a, out_1) and torch.equal(lse_a, lse_1)
+    assert_matches_golden(case2, out_a, lse_a)
+    assert_matches_golden(case2, out_2, lse_2)
+
+
+def test_native_mx_flashdecode_all_masked_batch(device):
+    case = native_case(q_lengths=(4, 4), k_lengths=(2048, 2048), q_heads=2, kv_heads=1, seed=42)
+    q, k, v = (t.to(device) for t in case["qkv"])
+    qs, ks, vs = public_scales(case, device)
+    seqused = torch.tensor([0, 2048], dtype=torch.int32, device=device)
+    expected, expected_lse = golden(case)
+    for num_splits in (0, 2):
+        out, lse = flash_attn_varlen_func(
+            q,
+            k,
+            v,
+            seqused_k=seqused,
+            max_seqlen_k=2048,
+            num_splits=num_splits,
+            mx_scale_q=qs,
+            mx_scale_k=ks,
+            mx_scale_v=vs,
+            return_lse=True,
+        )
+        torch.npu.synchronize()
+        check(out.cpu()[1], expected[1])
+        check_quantized_lse(lse.cpu()[1], expected_lse[1])
+        assert torch.all(out.cpu()[0] == 0)
+        assert torch.isposinf(lse.cpu()[0]).all()
+
+
+def test_native_mx_flashdecode_paged_matches_golden(device):
+    case = native_case(q_lengths=(16,), k_lengths=(2048,), q_heads=8, kv_heads=2, seed=42)
+    expected, expected_lse = golden(case)
+    for page_size, split_cases in ((128, (0, 2)), (256, (0, 3))):
+        for num_splits in split_cases:
+            out, lse = run_paged(case, device, page_size=page_size, num_splits=num_splits)
+            torch.npu.synchronize()
+            check(out.cpu(), expected)
+            check_quantized_lse(lse.cpu(), expected_lse)
+
+
+def test_native_mx_flashdecode_tnd_matches_golden(device):
+    core_num = _mx_cube_core_num()
+    case = tnd_case(q_lengths=(4, 16), k_lengths=(1025, 2049), q_heads=4, kv_heads=2, seed=42)
+    out_auto, lse_auto = run_tnd(case, device, num_splits=0)
+    out_e1, lse_e1 = run_tnd(case, device, num_splits=1)
+    out_e2, lse_e2 = run_tnd(case, device, num_splits=2)
+    torch.npu.synchronize()
+    if core_num >= 32:
+        assert torch.equal(out_auto, out_e2)
+        assert torch.equal(lse_auto, lse_e2)
+    else:
+        assert torch.equal(out_auto, out_e1)
+        assert torch.equal(lse_auto, lse_e1)
+    assert_matches_golden(case, out_auto, lse_auto)
+    assert_matches_golden(case, out_e2, lse_e2)
+
+
+def test_native_mx_flashdecode_tnd_paged_matches_golden(device):
+    case = tnd_case(q_lengths=(4, 16), k_lengths=(1025, 2049), q_heads=4, kv_heads=2, seed=42)
+    for num_splits in (0, 2):
+        out, lse = run_tnd_paged(case, device, page_size=256, num_splits=num_splits)
+        torch.npu.synchronize()
+        assert_matches_golden(case, out, lse)
+
+
+def test_native_mx_flashdecode_tnd_restores_unused_token_rows(device):
+    case = tnd_case(q_lengths=(8, 8), k_lengths=(2048, 2048), q_heads=4, kv_heads=2, seed=42)
+    used_q = (4, 4)
+    seqused_q = torch.tensor(used_q, dtype=torch.int32, device=device)
+    total_q = sum(case["q_lengths"])
+    out_pre = torch.full((total_q, 4, 128), 7.0, dtype=torch.bfloat16, device=device)
+    result = _raw_tnd_mx_call(case, device, out=out_pre, seqused_q=seqused_q)
+    out, lse = result[0], result[1]
+    torch.npu.synchronize()
+    assert out.data_ptr() == out_pre.data_ptr()
+    compact = compact_tnd_case(case, used_q, case["k_lengths"])
+    expected, expected_lse = golden(compact)
+    rows = tnd_used_row_index(case, used_q)
+    check(out.cpu()[rows], expected)
+    check_quantized_lse(lse.cpu()[:, rows], expected_lse)
+    unused = [r for r in range(total_q) if r not in set(rows.tolist())]
+    unused_t = torch.tensor(unused, dtype=torch.long)
+    assert len(unused) == total_q - sum(used_q)
+    assert torch.equal(
+        out.cpu()[unused_t],
+        torch.full((len(unused), 4, 128), 7.0, dtype=torch.bfloat16),
+    )
+
+
+def test_flash_attn_combine_matches_reference_and_bf16(device):
+    torch.manual_seed(0)
+    num_splits, batch, seqlen, heads, dim = 3, 1, 5, 2, 128
+    out_partial = torch.randn(
+        num_splits, batch, seqlen, heads, dim, dtype=torch.float32, device=device
+    )
+    lse_partial = torch.randn(num_splits, batch, seqlen, heads, dtype=torch.float32, device=device)
+    out, lse = flash_attn_combine(out_partial, lse_partial)
+    torch.npu.synchronize()
+    assert out.shape == (batch, seqlen, heads, dim)
+    assert lse.shape == (batch, seqlen, heads)
+    assert out.dtype == torch.float32 and lse.dtype == torch.float32
+    weights = torch.softmax(lse_partial.cpu(), dim=0)
+    ref_out = (weights.unsqueeze(-1) * out_partial.cpu()).sum(0)
+    ref_lse = torch.logsumexp(lse_partial.cpu(), dim=0)
+    torch.testing.assert_close(out.cpu(), ref_out, atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(lse.cpu(), ref_lse, atol=2e-5, rtol=2e-5)
+
+    out_bf16, lse_bf16 = flash_attn_combine(out_partial, lse_partial, out_dtype=torch.bfloat16)
+    torch.npu.synchronize()
+    assert out_bf16.dtype == torch.bfloat16
+    assert lse_bf16.dtype == torch.float32
+    torch.testing.assert_close(out_bf16.cpu().float(), ref_out, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(lse_bf16.cpu(), ref_lse, atol=2e-5, rtol=2e-5)
+
+    out_a, lse_a = flash_attn_combine(out_partial, lse_partial)
+    out_b, lse_b = flash_attn_combine(out_partial, lse_partial)
+    torch.npu.synchronize()
+    assert torch.equal(out_a, out_b) and torch.equal(lse_a, lse_b)
+    assert torch.equal(out_a, out)
+
+    out_nl, lse_nl = flash_attn_combine(out_partial, lse_partial, return_lse=False)
+    torch.npu.synchronize()
+    assert lse_nl is None
+    assert torch.equal(out_nl, out_a)
+
+    out_tnd_partial = torch.randn(
+        num_splits, seqlen, heads, dim, dtype=torch.float32, device=device
+    )
+    lse_tnd_partial = torch.randn(num_splits, seqlen, heads, dtype=torch.float32, device=device)
+    out_tnd, lse_tnd = flash_attn_combine(out_tnd_partial, lse_tnd_partial)
+    torch.npu.synchronize()
+    assert out_tnd.shape == (seqlen, heads, dim)
+    assert lse_tnd.shape == (seqlen, heads)
+    weights_t = torch.softmax(lse_tnd_partial.cpu(), dim=0)
+    ref_tnd = (weights_t.unsqueeze(-1) * out_tnd_partial.cpu()).sum(0)
+    torch.testing.assert_close(out_tnd.cpu(), ref_tnd, atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(
+        lse_tnd.cpu(), torch.logsumexp(lse_tnd_partial.cpu(), dim=0), atol=2e-5, rtol=2e-5
+    )
+
+
+def test_flash_attn_combine_sentinel_contract(device):
+    torch.manual_seed(0)
+    num_splits, batch, seqlen, heads, dim = 3, 1, 4, 2, 128
+    out_partial = torch.randn(
+        num_splits, batch, seqlen, heads, dim, dtype=torch.float32, device=device
+    )
+    lse_partial = torch.zeros(num_splits, batch, seqlen, heads, dtype=torch.float32, device=device)
+    # Row 0: finite split 0/2 plus an empty split 1 encoded as -FLT_MAX whose
+    # huge partial output must receive zero weight.
+    lse_partial[0, :, 0, :] = 1.0
+    lse_partial[1, :, 0, :] = -torch.finfo(torch.float32).max
+    lse_partial[2, :, 0, :] = 2.0
+    out_partial[1, :, 0, :, :] = 1e6
+    # Row 1: +inf in any split poisons the row to out = 0, lse = +inf.
+    lse_partial[:, :, 1, :] = torch.tensor(
+        [0.0, float("inf"), 1.0], dtype=torch.float32, device=device
+    ).reshape(3, 1, 1)
+    # Row 2: NaN in any split gives out = 0, lse = NaN.
+    lse_partial[:, :, 2, :] = torch.tensor(
+        [0.0, float("nan"), 1.0], dtype=torch.float32, device=device
+    ).reshape(3, 1, 1)
+    # Row 3: ordinary finite splits to check the rest of the tile is untouched.
+    lse_partial[0, :, 3, :] = 0.5
+    lse_partial[1, :, 3, :] = -0.5
+    lse_partial[2, :, 3, :] = 1.5
+    out, lse = flash_attn_combine(out_partial, lse_partial)
+    torch.npu.synchronize()
+
+    lse_cpu = lse_partial.cpu()
+    out_cpu = out_partial.cpu()
+    l0 = lse_cpu[:, :, 0, :]
+    weights = torch.exp(l0 - l0.max(0).values)
+    weights[1] = 0.0
+    weights = weights / weights.sum(0, keepdim=True)
+    ref0 = (weights.unsqueeze(-1) * out_cpu[:, :, 0]).sum(0)
+    torch.testing.assert_close(out.cpu()[:, 0], ref0, atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(
+        lse.cpu()[:, 0], torch.logsumexp(l0[[0, 2]], dim=0), atol=2e-5, rtol=2e-5
+    )
+    assert torch.all(out.cpu()[:, 1] == 0)
+    assert torch.isposinf(lse.cpu()[:, 1]).all()
+    assert torch.all(out.cpu()[:, 2] == 0)
+    assert torch.isnan(lse.cpu()[:, 2]).all()
+    weights3 = torch.softmax(lse_cpu[:, :, 3, :], dim=0)
+    ref3 = (weights3.unsqueeze(-1) * out_cpu[:, :, 3]).sum(0)
+    torch.testing.assert_close(out.cpu()[:, 3], ref3, atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(
+        lse.cpu()[:, 3], torch.logsumexp(lse_cpu[:, :, 3, :], dim=0), atol=2e-5, rtol=2e-5
+    )
+
+
+# ── B5: targeted sync events and exact per-sequence KV tile counts ──────────
+
+
+@pytest.mark.parametrize("cu_seqlens_k", [True, False], ids=["cu-k", "seqused-k"])
+def test_native_mx_tnd_variable_sequences_use_exact_kv_tile_counts(device, cu_seqlens_k):
+    case = tnd_case(
+        q_lengths=(1, 17, 3, 9, 5),
+        k_lengths=(127, 128, 129, 257, 1),
+        q_heads=4,
+        kv_heads=2,
+        seed=42,
+    )
+    out, lse = run_tnd(case, device, cu_seqlens_k=cu_seqlens_k)
+    torch.npu.synchronize()
+    assert_matches_golden(case, out, lse)
+
+
+def test_native_mx_tnd_paged_variable_sequences_use_exact_kv_tile_counts(device):
+    case = tnd_case(
+        q_lengths=(1, 17, 3, 9, 5),
+        k_lengths=(127, 128, 129, 257, 1),
+        q_heads=4,
+        kv_heads=2,
+        seed=42,
+    )
+    out, lse = run_tnd_paged(case, device, page_size=128)
+    torch.npu.synchronize()
+    assert_matches_golden(case, out, lse)
+
+
+def test_native_mx_load_kv_events_replace_full_pipe_barrier():
+    root = Path(__file__).resolve().parents[1]
+    cases = (
+        ("csrc/ascend950/common/mxfp8/qk_matmul_mx.hpp", "LoadK", "ComputeQK"),
+        ("csrc/ascend950/common/mxfp8/pv_matmul_mx.hpp", "LoadV", "ComputePV"),
+    )
+    for rel, loader, consumer in cases:
+        text = (root / rel).read_text(encoding="utf-8")
+        load_start = text.index(f"void {loader}(")
+        compute_start = text.index(f"void {consumer}(", load_start)
+        load_body = text[load_start:compute_start]
+        assert "PipeBarrier<PIPE_ALL>" not in load_body
+        assert "SetFlag<AscendC::HardEvent::MTE2_MTE1>" in load_body
+        consume_body = text[compute_start:]
+        assert "WaitFlag<AscendC::HardEvent::MTE2_MTE1>" in consume_body

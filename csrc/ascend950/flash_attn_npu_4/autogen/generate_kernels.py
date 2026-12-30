@@ -88,7 +88,7 @@ def mxfp8_placeholder() -> Kernel:
         + 'static_assert(FaMx::ScaleRowBytes(80) == 4, "D=80 pads to four scale groups");\n'
         + "// Production MX launch ABI and cross-core flag-id budget (design doc 10.5\n"
         + "// decision 4): ids 0..6 only, id 7 is the debug-only readback.\n"
-        + 'static_assert(sizeof(FaMxFwd::MxFwdArgs) == 224, "production MX launch ABI");\n'
+        + 'static_assert(sizeof(FaMxFwd::MxFwdArgs) == 232, "production MX launch ABI");\n'
         + 'static_assert(fa950_mx_plan::kProductionFlagIdMax == 6U, "production flag ids 0..6");\n'
         + "static_assert(fa950_mx_plan::kProductionFlagIdMax < fa950_mx_plan::kFlagIdDebugReadback,\n"
         + '              "production never reaches the debug readback id");\n'

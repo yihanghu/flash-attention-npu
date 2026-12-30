@@ -42,15 +42,16 @@
 // ASC launch syntax.
 #include "aicpu_launch.hpp"
 
-// Native MXFP8 forward (design doc 10.2 / 10.3 / 10.5): a self-contained host
-// entry that never threads through the FA4 tiling / scheduler-metadata path.
-#include "mx_fwd_host.hpp"
-
 template <typename Writer>
 static at::Tensor GetSchedulerMetadataImpl(FAMetadataArgs args, const at::Tensor& cache_seqlens,
                                            const std::optional<at::Tensor>& cu_seqlens_q,
                                            const std::optional<at::Tensor>& seqused_q, const at::Tensor& runtime,
                                            const at::Tensor& launch_cu_seqlens_k, const char* kv_name, Writer&& write);
+
+// Native MXFP8 forward (design doc 10.2 / 10.3 / 10.5 / 10.8): a self-contained
+// host entry; its scheduler metadata is built through the shared AICPU entry
+// declared in mx_fwd_host.hpp and defined in flash_api.cpp.
+#include "mx_fwd_host.hpp"
 
 #define CHECK_CONTIGUOUS(x) TORCH_CHECK(x.is_contiguous(), #x " must be contiguous")
 
@@ -139,8 +140,8 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> q_v_
         // Native MXFP8 delegates to its own host entry before the shared v4 body
         // runs, so that paged K/V may stay non-contiguous (the shared body
         // force-checks contiguity for every quantized mode at the CHECK_CONTIGUOUS
-        // pair below) and so MX never reaches the tensorwise tiling / metadata
-        // machinery (design doc 10.4.3 assigns that integration to Phase B).
+        // pair below) and so MX keeps its own self-scheduling kernel while still
+        // sharing the scheduler-metadata provenance / packaging machinery.
         //
         // The generic v4 rejections live downstream of this delegate, so repeat
         // the ones MX must honour too.
@@ -149,7 +150,8 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> q_v_
         TORCH_CHECK(!learnable_sink_.has_value(), "950 backend (v4) does not support learnable_sink");
         TORCH_CHECK(!pack_gqa_.has_value() || !pack_gqa_.value(), "950 backend (v4) does not support pack_gqa");
         TORCH_CHECK(!q_v_.has_value(), "950 backend (v4) does not support a second query tensor (q_v)");
-        TORCH_CHECK(num_splits >= 0, "950 backend (v4) requires num_splits >= 0");
+        TORCH_CHECK(num_splits >= 0 && num_splits <= static_cast<int64_t>(blockDim),
+                    "950 backend (v4) requires num_splits in [0, ", blockDim, "]");
         TORCH_CHECK(softcap >= 0.0f, "softcap must be non-negative (0.0 disables softcap)");
         TORCH_CHECK(q.device().type() == at::kPrivateUse1, "query must be on NPU");
         TORCH_CHECK(k.device() == q.device() && v.device() == q.device(),

@@ -1180,21 +1180,24 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             and not disable_scheduler_metadata
             and (seqused_k is not None or cu_seqlens_k is not None)
         )
-        # Native MXFP8 has no scheduler metadata yet (design doc 10.4.3 assigns
-        # it to Phase B), so never auto-build one for an MX call: the C++ host
-        # rejects build_scheduler_metadata and a supplied metadata tensor alike.
-        if _quant_mode(q, q_descale, k_descale, v_descale, mx_scale_q, mx_scale_k, mx_scale_v) == (
-            _QUANT_MODE_MXFP8
-        ):
-            build_scheduler_metadata = False
+        native_mx = _quant_mode(
+            q, q_descale, k_descale, v_descale, mx_scale_q, mx_scale_k, mx_scale_v
+        ) == (_QUANT_MODE_MXFP8)
         # The forward launch normalizes the SWA window against max_seqlen_k. A
         # declared bound can be looser than the actual lengths (paged KV: the
         # page capacity), so when the caller does not pin it, use the actual
         # max KV length for both the metadata and the forward launch. Otherwise
         # a finite window that covers the real lengths but not the capacity
-        # fails to collapse and produces the wrong mask.
+        # fails to collapse and produces the wrong mask. Under graph capture a
+        # host read of the device lengths is illegal; the native MXFP8 host
+        # derives its capture bounds from the static tensor shapes instead,
+        # and BF16 keeps its existing explicit-bound requirement for capture.
         fwd_max_seqlen_k = max_seqlen_k
-        if build_scheduler_metadata and max_seqlen_k is None:
+        if (
+            build_scheduler_metadata
+            and max_seqlen_k is None
+            and not (native_mx and torch.npu.is_current_stream_capturing())
+        ):
             kv_seqlens = seqused_k
             if kv_seqlens is None:
                 kv_seqlens = cu_seqlens_k[1:] - cu_seqlens_k[:-1]

@@ -23,9 +23,9 @@
 //         wait O -> rescale + accumulate -> set O
 //
 // The AIC therefore runs tile t+1's QK while the AIV runs tile t's softmax: the
-// AIC <-> AIV overlap is real. There is NO MTE2 / compute overlap inside the
-// AIC, because LoadK still ends on a PipeBarrier<PIPE_ALL>; that is a Phase-B
-// perf item, not a correctness one.
+// AIC <-> AIV overlap is real. LoadK / LoadV order their MTE2 copies against
+// the consuming MTE1 L1 -> L0 loads with targeted MTE2_MTE1 event pairs
+// (EVENT_ID0 / EVENT_ID1) instead of a full PIPE_ALL barrier.
 //
 // Flag protocol (mode 4, ids 0..6; the AIC addresses the two AIV sub-cores as
 // id and id + 16, each AIV only ever touches id):
@@ -152,6 +152,7 @@ __aicore__ inline void MxFwdBody(const MxFwdArgs& a)
     const uint32_t maxQSeqlen = a.maxQSeqlen;
     const uint32_t maxKvSeqlen = a.maxKvSeqlen;
     const uint32_t kvTilesPerSplit = a.kvTilesPerSplit;
+    const uint32_t partialLayout = a.partialLayout;
 
     ASCENDC_ASSERT((qRows % 32U == 0U), { KERNEL_LOG(KERNEL_ERROR, "qTile must be a multiple of 32"); });
     ASCENDC_ASSERT((kvTile % 64U == 0U), { KERNEL_LOG(KERNEL_ERROR, "kvTile must be 64-aligned for MX"); });
@@ -171,21 +172,18 @@ __aicore__ inline void MxFwdBody(const MxFwdArgs& a)
     const uint32_t qTilesPerBatch = (maxQSeqlen + qRows - 1U) / qRows;
     const uint32_t tasksPerBatchHead = qTilesPerBatch * numSplits;
     const uint32_t totalTasks = batch * numHeads * tasksPerBatchHead;
-    // The kernel walks tiles of the MAXIMUM KV length, not of kvSeqPad: the host
-    // pads KV rows to a whole tile, but a fully padded trailing tile would be
-    // pure waste, and totalKvTiles * kvTile == kvSeqPad only when maxKvSeqlen is
-    // already tile aligned.
-    const uint32_t totalKvTiles = (maxKvSeqlen + kvTile - 1U) / kvTile;
     const uint32_t gqaGroup = numHeads / numHeadsKv;
 
-    ASCENDC_ASSERT((kvTilesPerSplit >= 1U && kvTilesPerSplit * numSplits >= totalKvTiles),
+    // Each task walks the exact tile count of its own batch (read from the
+    // per-batch device metadata), split evenly over the task's splits. An empty
+    // split is legal: it writes the -FLT_MAX / +inf sentinel rows the combine
+    // already handles.
+    ASCENDC_ASSERT((kvTilesPerSplit >= 1U &&
+                    (maxKvSeqlen + kvTile - 1U) / kvTile <= static_cast<uint64_t>(kvTilesPerSplit) * numSplits),
                    { KERNEL_LOG(KERNEL_ERROR, "kvTilesPerSplit must cover every KV tile"); });
-    // Every split must own at least one tile, otherwise its partial O / LSE rows
-    // would never be written and fwd_combine would read uninitialised memory.
-    ASCENDC_ASSERT((numSplits == 1U || (numSplits - 1U) * kvTilesPerSplit < totalKvTiles),
-                   { KERNEL_LOG(KERNEL_ERROR, "the last FlashDecode split must not be empty"); });
     ASCENDC_ASSERT((a.flashDecode == 0U || a.partialOSeqStride == dv),
                    { KERNEL_LOG(KERNEL_ERROR, "FlashDecode partial O rows must be exactly dv apart"); });
+    ASCENDC_ASSERT((partialLayout <= 1U), { KERNEL_LOG(KERNEL_ERROR, "partialLayout must be 0 or 1"); });
 
     // ── plans ──
     const uint32_t readbackBytes = kDumpPScale ? 2U * fa950_mx_plan::PScaleHalfBytes(qRows, kvTile) : 0U;
@@ -225,6 +223,8 @@ __aicore__ inline void MxFwdBody(const MxFwdArgs& a)
     GlobalTensor<ElementScale> gQScale;
     GlobalTensor<ElementScale> gKScale;
     GlobalTensor<ElementScale> gVScale;
+    GlobalTensor<int32_t> gSeqlenMeta;
+    gSeqlenMeta.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(a.seqlenMetaAddr));
 
     BlockQkMatmulMx qk(resource, l1Plan, ubPlan, qRows, kvTile, dqkPad);
     BlockPvMatmulMx pv(resource, l1Plan, ubPlan, qRows, kvTile, dvPad);
@@ -247,14 +247,12 @@ __aicore__ inline void MxFwdBody(const MxFwdArgs& a)
         const uint32_t h = bh - b * numHeads;
         const uint32_t hkv = h / gqaGroup;
 
-        const uint32_t tileStart = split * kvTilesPerSplit;
-        // Guarded against the unsigned underflow an empty split would produce:
-        // tileStart >= tileEnd then means "no KV tile", which the AIV turns into
-        // an empty-row store.
-        const uint32_t tileEnd =
-            (tileStart >= totalKvTiles)
-                ? tileStart
-                : ((totalKvTiles - tileStart < kvTilesPerSplit) ? totalKvTiles : (tileStart + kvTilesPerSplit));
+        // Per-batch exact KV tile count; both halves of the block read the same
+        // metadata, so they agree on the split intervals.
+        const uint32_t kvLen = static_cast<uint32_t>(gSeqlenMeta.GetValue(b * 2U + 1U));
+        const uint32_t kvTiles = (kvLen + kvTile - 1U) / kvTile;
+        const uint32_t tileStart = static_cast<uint32_t>(static_cast<uint64_t>(kvTiles) * split / numSplits);
+        const uint32_t tileEnd = static_cast<uint32_t>(static_cast<uint64_t>(kvTiles) * (split + 1U) / numSplits);
         if (tileStart >= tileEnd) {
             // A task with no KV tile does no flag traffic at all; the AIV still
             // stores the empty-row sentinel for it.
@@ -390,11 +388,9 @@ __aicore__ inline void MxFwdBody(const MxFwdArgs& a)
         const uint64_t lseTokBase = static_cast<uint64_t>(gTokenBase.GetValue(b * 2U + 1U));
 
         const uint32_t qRowStart = qTileIdx * qRows;
-        const uint32_t tileStart = split * kvTilesPerSplit;
-        const uint32_t tileEnd =
-            (tileStart >= totalKvTiles)
-                ? tileStart
-                : ((totalKvTiles - tileStart < kvTilesPerSplit) ? totalKvTiles : (tileStart + kvTilesPerSplit));
+        const uint32_t kvTiles = (kvLen + kvTile - 1U) / kvTile;
+        const uint32_t tileStart = static_cast<uint32_t>(static_cast<uint64_t>(kvTiles) * split / numSplits);
+        const uint32_t tileEnd = static_cast<uint32_t>(static_cast<uint64_t>(kvTiles) * (split + 1U) / numSplits);
 
         // Only the online state is reset; the flags are left exactly as the
         // previous task's last tile left them.
@@ -432,9 +428,12 @@ __aicore__ inline void MxFwdBody(const MxFwdArgs& a)
         // additionally clamps by qLen so a TND batch can never clobber its
         // neighbour's rows.
         uint32_t rowsInTile;
-        if (a.flashDecode != 0U) {
+        if (a.flashDecode != 0U && partialLayout == 0U) {
             rowsInTile = (maxQSeqlen - qRowStart < qRows) ? (maxQSeqlen - qRowStart) : qRows;
         } else {
+            // Both the direct path and the TND FlashDecode partials are laid out
+            // per packed token, so a batch writes only its own used rows and
+            // must never touch a neighbour's tokens.
             rowsInTile = (qLen > qRowStart) ? ((qLen - qRowStart < qRows) ? (qLen - qRowStart) : qRows) : 0U;
         }
         const uint32_t nrows =
@@ -443,13 +442,22 @@ __aicore__ inline void MxFwdBody(const MxFwdArgs& a)
         MxStoreTarget target{};
         target.nrows = nrows;
         if (a.flashDecode != 0U) {
-            const uint64_t splitBatchHead = (static_cast<uint64_t>(split) * batch + b) * numHeads + h;
-            target.outRowBase = splitBatchHead * a.partialOHeadStride +
-                                static_cast<uint64_t>(qRowStart + rowBase) * a.partialOSeqStride;
+            uint64_t splitHead = 0U;
+            uint64_t tokenRow = qRowStart + rowBase;
+            if (partialLayout != 0U) {
+                // TND: partials are head-major token contiguous
+                // [numSplits, numHeads, total_q, dv]; the batch's token base is
+                // lseTokBase, i.e. cu_seqlens_q[b].
+                splitHead = static_cast<uint64_t>(split) * numHeads + h;
+                tokenRow = lseTokBase + qRowStart + rowBase;
+            } else {
+                splitHead = (static_cast<uint64_t>(split) * batch + b) * numHeads + h;
+            }
+            target.outRowBase = splitHead * a.partialOHeadStride + tokenRow * a.partialOSeqStride;
             // The partial rows are exactly dv apart, so StorePartialFp32 needs no
             // GM row stride; the in-kernel assert above pins partialOSeqStride.
             target.outSeqStride = 0U;
-            target.lseRowBase = splitBatchHead * a.partialLseHeadStride + (qRowStart + rowBase);
+            target.lseRowBase = splitHead * a.partialLseHeadStride + tokenRow;
             target.writeLse = 1U;
             // The store needs the batch's own geometry to tell a partial that is
             // empty only in this split (-FLT_MAX) from a row no split can ever

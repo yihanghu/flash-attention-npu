@@ -81,9 +81,10 @@ class BlockQkMatmulMx {
     // GM -> L1 for one K tile, into the K L1 stage at kDataOffset / kScaleOffset.
     //
     // Split out of operator() so the production pipeline can prefetch the next
-    // tile into the other K stage while this tile's matmul runs. The trailing
-    // PipeBarrier<PIPE_ALL> keeps the load ordered before anything reads the
-    // slot, which is what the gate kernel relied on.
+    // tile into the other K stage while this tile's matmul runs. The GM -> L1
+    // copies run on MTE2 and ComputeQK reads the slot on MTE1, so the trailing
+    // MTE2_MTE1 event pair (EVENT_ID0) orders them without a full PIPE_ALL
+    // barrier that would stall the other AIC pipes.
     __aicore__ inline void LoadK(AscendC::GlobalTensor<ElementData> kGm, AscendC::GlobalTensor<ElementScale> kScaleGm,
                                  uint32_t kDataOffset, uint32_t kScaleOffset)
     {
@@ -97,7 +98,7 @@ class BlockQkMatmulMx {
         CopyGmToL1ScaleBCol{}(RtL1(resource_.l1Buf.template GetBufferByByte<ElementScale>(kScaleOffset),
                                    FaMx::MakeL1ScaleLayoutB(kGroups_, kvTile_)),
                               RtGm(kScaleGm, tla::MakeMxScaleLayout<ElementScale, TagCol, true>(kGroups_, kvTile_)));
-        AscendC::PipeBarrier<PIPE_ALL>();
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID0);
     }
 
     // L1 -> L0 -> mmad -> UB for one KV tile. sUbOffset selects the S UB stage.
@@ -109,6 +110,10 @@ class BlockQkMatmulMx {
         // rank-only predicates that both accept either tile, so a swapped pair
         // would compile and silently produce wrong results. The pairing is
         // therefore spelled out at every call site.
+        //
+        // Order the MTE2 K load against the MTE1 L1 -> L0 reads. Q was loaded
+        // once by LoadQ behind a full barrier, so only K needs this wait.
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID0);
         auto l0A = RtL0A(resource_.l0ABuf.template GetBufferByByte<ElementDataMx>(0U),
                          tla::MakeLayout<ElementData, TagZn>(qRows_, dqkPad_));
         auto l0B = RtL0B(resource_.l0BBuf.template GetBufferByByte<ElementDataMx>(0U),

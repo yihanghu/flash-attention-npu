@@ -31,8 +31,14 @@
 //                always BF16, never Q's fp8 dtype), written with byte-granular
 //                DataCopyPad because dv is not required to be 32 B aligned;
 //   lse          caller layout, FP32, rows contiguous per (batch, head);
-//   partialO     [numSplits, batch, numHeads, maxQSeqlen, dv] FP32, FlashDecode;
-//   partialLse   [numSplits, batch, numHeads, maxQSeqlen]     FP32, FlashDecode.
+//   partialO     FP32, FlashDecode. Dense/paged (partialLayout == 0):
+//                [numSplits, batch, numHeads, maxQSeqlen, dv];
+//                packed TND (partialLayout == 1):
+//                [numSplits, numHeads, total_q, dv], head-major token contiguous;
+//   partialLse   FP32, FlashDecode. Dense/paged (partialLayout == 0):
+//                [numSplits, batch, numHeads, maxQSeqlen];
+//                packed TND (partialLayout == 1):
+//                [numSplits, numHeads, total_q], head-major token contiguous.
 //
 // Per-batch device metadata (the kernel reads it once per task):
 //
@@ -110,8 +116,11 @@ struct MxFwdArgs {
     uint32_t partialOSeqStride{0};
     uint32_t partialLseHeadStride{0};
 
-    // ── FlashDecode split width, in KV tiles ──
+    // ── FlashDecode split width, in KV tiles (debug dump stride only) ──
     uint32_t kvTilesPerSplit{0};
+    // ── FlashDecode partial layout: 0 = dense [splits, B, H, S, dv], 1 = TND
+    //    head-major token contiguous [splits, H, total_q, dv] ──
+    uint32_t partialLayout{0};
 };
 
 // Cross-frontend ABI guard: the host TU fills this struct and the ASC TU reads
@@ -161,7 +170,8 @@ static_assert(offsetof(MxFwdArgs, partialOHeadStride) == 208, "cross-frontend la
 static_assert(offsetof(MxFwdArgs, partialOSeqStride) == 212, "cross-frontend launch ABI");
 static_assert(offsetof(MxFwdArgs, partialLseHeadStride) == 216, "cross-frontend launch ABI");
 static_assert(offsetof(MxFwdArgs, kvTilesPerSplit) == 220, "cross-frontend launch ABI");
-static_assert(sizeof(MxFwdArgs) == 224, "cross-frontend launch ABI");
+static_assert(offsetof(MxFwdArgs, partialLayout) == 224, "cross-frontend launch ABI");
+static_assert(sizeof(MxFwdArgs) == 232, "cross-frontend launch ABI");
 
 // Defined in the ASC translation unit (mx_fwd_kernel.cpp); the host TU must not
 // use ASC launch syntax. This entry ALWAYS instantiates the production kernel,

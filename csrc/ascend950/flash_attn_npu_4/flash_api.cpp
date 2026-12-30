@@ -84,6 +84,25 @@ static at::Tensor GetSchedulerMetadataImpl(FAMetadataArgs args, const at::Tensor
     return metadata;
 }
 
+namespace FaMxFwd {
+at::Tensor mx_build_scheduler_metadata(FAMetadataArgs args, const at::Tensor& seqlens_k,
+                                       const std::optional<at::Tensor>& cu_seqlens_q,
+                                       const std::optional<at::Tensor>& seqused_q,
+                                       const at::Tensor& launch_cu_seqlens_k, const char* kv_name)
+{
+    // Native MXFP8 self-schedules from MxFwdArgs; the metadata still goes
+    // through the shared AICPU entry (quantMode = 2, no runtime tiling buffer)
+    // so its provenance byte and auto-FlashDecode policy match the BF16 path.
+    return GetSchedulerMetadataImpl(
+        args, seqlens_k, cu_seqlens_q, seqused_q, at::Tensor(), launch_cu_seqlens_k, kv_name,
+        FA_DFX_ATTRS({"quant_mode", args.quantMode}, {"max_seqlen_q", args.maxQSeqlen}, {"nheads", args.numHeads},
+                     {"nheads_kv", args.numHeadsK}, {"headdim", args.embeddingSize}, {"headdim_v", args.embeddingSizeV},
+                     {"causal", args.maskType == 1U},
+                     {"window_size", fa_profile::WindowSize{args.windowSizeLeft, args.windowSizeRight}},
+                     {"num_splits", args.numSplits}));
+}
+} // namespace FaMxFwd
+
 at::Tensor get_scheduler_metadata(int64_t batch_size, int64_t max_seqlen_q, int64_t max_seqlen_k, int64_t num_heads_q,
                                   int64_t num_heads_kv, int64_t headdim, int64_t headdim_v,
                                   std::optional<at::Tensor> cache_seqlens,
@@ -122,9 +141,8 @@ at::Tensor get_scheduler_metadata(int64_t batch_size, int64_t max_seqlen_q, int6
                     "seqused_q must be a contiguous int32 tensor of shape [batch] on NPU");
     }
     // Tri-state wire value: 0 = none, 1 = tensorwise FP8, 2 = native MXFP8.
-    // MX metadata is fully supported here even though mha_fwd cannot launch an
-    // MX kernel instance yet, so scheduling for MX can be prepared and tested
-    // ahead of M2.
+    // Native MXFP8 metadata records quantMode = 2 (provenance / auto-FD policy
+    // alignment with BF16); all three modes share the same metadata entry.
     TORCH_CHECK(quantMode == kQuantModeNone || quantMode == kQuantModeTensorwiseFp8 || quantMode == kQuantModeMxFp8,
                 "unsupported quantization mode");
     TORCH_CHECK(quantMode != kQuantModeTensorwiseFp8 || (headdim == 128 && headdim_v == 128),

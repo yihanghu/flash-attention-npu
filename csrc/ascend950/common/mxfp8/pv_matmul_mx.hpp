@@ -66,13 +66,11 @@ class BlockPvMatmulMx {
 
     // GM -> L1 for one V tile, into the V L1 stage at vDataOffset / vScaleOffset.
     //
-    // The trailing PipeBarrier<PIPE_ALL> is REQUIRED, not cosmetic: the L1 -> L0
-    // copies in ComputePV run on MTE1 while this load runs on MTE2, and the
-    // hardware does not track the address dependency between the two. CATLASS's
-    // own FAI MX PV block inserts an explicit MTE2_MTE1 event pair here for
-    // exactly this reason. A full barrier also covers the FIX -> M ordering of
-    // the previous tile's fixpipe, because the next Mmad overwrites the same
-    // L0C buffer. Replacing it with a targeted event pair is a Phase-B perf item.
+    // The L1 -> L0 copies in ComputePV run on MTE1 while this load runs on
+    // MTE2, and the hardware does not track the address dependency between the
+    // two, so the trailing MTE2_MTE1 event pair (EVENT_ID1) orders them; the
+    // FIX -> M ordering of the previous tile's fixpipe is still covered by the
+    // PIPE_ALL barrier inside ComputePV before its Mmad.
     __aicore__ inline void LoadV(AscendC::GlobalTensor<ElementData> vGm, AscendC::GlobalTensor<ElementScale> vScaleGm,
                                  uint32_t vDataOffset, uint32_t vScaleOffset)
     {
@@ -86,7 +84,7 @@ class BlockPvMatmulMx {
         CopyGmToL1ScaleBRow{}(RtL1(resource_.l1Buf.template GetBufferByByte<ElementScale>(vScaleOffset),
                                    FaMx::MakeL1ScaleLayoutB(kvGroups_, dvPad_)),
                               RtGm(vScaleGm, tla::MakeMxScaleLayout<ElementScale, TagRow, true>(kvGroups_, dvPad_)));
-        AscendC::PipeBarrier<PIPE_ALL>();
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID1);
     }
 
     // L1 -> L0 -> mmad -> UB for one KV tile. pStage selects the L1P P stage and
@@ -97,6 +95,8 @@ class BlockPvMatmulMx {
         // Wait for the AIV's P. The waiter pipe is MTE1 because the consumer of
         // the L1P slot is the L1 -> L0A load.
         AicWaitCrossCore<PIPE_MTE1>(pFlag);
+        // Order the MTE2 V load against the MTE1 L1 -> L0B read.
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID1);
 
         auto l0A = RtL0A(resource_.l0ABuf.template GetBufferByByte<ElementDataMx>(0U),
                          tla::MakeLayout<ElementData, TagZn>(qRows_, kvTile_));
