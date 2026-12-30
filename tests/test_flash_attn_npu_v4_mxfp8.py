@@ -50,6 +50,7 @@ from tests.common.mxfp8_native_utils import (  # noqa: E402
     run_tnd,
     run_tnd_paged,
     tnd_case,
+    tnd_paged_cache,
     tnd_used_row_index,
 )
 
@@ -218,6 +219,67 @@ def test_native_mx_bnsd_storage(device):
     assert_matches_golden(case, out, lse)
 
 
+def _assert_paged_adapter_zero_copy(q, k_cache, v_cache, table):
+    """MX hands paged K/V views to the host without copying or canonicalizing."""
+    _, k_mx, v_mx = fa._prepare_forward_qkv(
+        q, k_cache, v_cache, table, append_kv=False, native_mx=True
+    )
+    assert k_mx is k_cache and v_mx is v_cache
+    assert k_mx.data_ptr() == k_cache.data_ptr()
+    assert v_mx.data_ptr() == v_cache.data_ptr()
+    assert k_mx.stride() == k_cache.stride() and v_mx.stride() == v_cache.stride()
+    # BF16 also keeps packed BBND/BNBD paged views zero-copy (dim 0 may stride).
+    bf16_q = torch.zeros_like(q, dtype=torch.bfloat16)
+    _, k_bf16, v_bf16 = fa._prepare_forward_qkv(
+        bf16_q, k_cache, v_cache, table, append_kv=False, native_mx=False
+    )
+    assert k_bf16 is k_cache and v_bf16 is v_cache
+
+
+def _decoded_paged_bf16(case, device, *, page_size, inner_layout, page_stride):
+    """Decoded BF16 operands scattered into the same paged layout as paged_cache."""
+    q_dense, k_dense, v_dense = decoded_inputs(case, dtype=torch.bfloat16)
+    batch, kv_len, kv_heads, dqk = k_dense.shape
+    dv = v_dense.shape[-1]
+    pages = (kv_len + page_size - 1) // page_size
+    capacity = pages * page_size
+    blocks = batch * pages
+    if inner_layout == "BBND":
+        k_shape = (blocks * page_stride, page_size, kv_heads, dqk)
+        v_shape = (blocks * page_stride, page_size, kv_heads, dv)
+    else:
+        k_shape = (blocks * page_stride, kv_heads, page_size, dqk)
+        v_shape = (blocks * page_stride, kv_heads, page_size, dv)
+    k_base = torch.zeros(k_shape, dtype=torch.bfloat16)
+    v_base = torch.zeros(v_shape, dtype=torch.bfloat16)
+    k_view = k_base[::page_stride]
+    v_view = v_base[::page_stride]
+    for b in range(batch):
+        kpad = torch.zeros((capacity, kv_heads, dqk), dtype=torch.bfloat16)
+        vpad = torch.zeros((capacity, kv_heads, dv), dtype=torch.bfloat16)
+        kpad[:kv_len] = k_dense[b]
+        vpad[:kv_len] = v_dense[b]
+        kp = kpad.reshape(pages, page_size, kv_heads, dqk)
+        vp = vpad.reshape(pages, page_size, kv_heads, dv)
+        start = b * pages
+        if inner_layout == "BBND":
+            k_view[start : start + pages] = kp
+            v_view[start : start + pages] = vp
+        else:
+            k_view[start : start + pages] = kp.transpose(1, 2)
+            v_view[start : start + pages] = vp.transpose(1, 2)
+    k_base = k_base.to(device)
+    v_base = v_base.to(device)
+    if inner_layout == "BBND":
+        k_cache = k_base[::page_stride]
+        v_cache = v_base[::page_stride]
+    else:
+        k_cache = k_base[::page_stride].transpose(1, 2)
+        v_cache = v_base[::page_stride].transpose(1, 2)
+    table = torch.arange(blocks, dtype=torch.int32, device=device).reshape(batch, pages)
+    return q_dense.to(device), k_cache, v_cache, table
+
+
 # The frozen P0 matrix only grows. ("BNBD", 64, 1) was replaced per the review
 # ruling (design doc 10.8 D1): page_size 64 is outside the contract and is
 # rejected below; 512 and 1024 cover the rest of the legal page sizes.
@@ -225,24 +287,61 @@ PAGED_CASES = [
     ("BBND", 128, 1),
     ("BNBD", 128, 1),
     ("BBND", 256, 1),
+    ("BNBD", 256, 2),
     ("BBND", 512, 1),
+    ("BNBD", 512, 1),
     ("BBND", 1024, 1),
+    ("BNBD", 1024, 2),
     ("BBND", 128, 2),
 ]
 
 
 @pytest.mark.parametrize("inner_layout,page_size,page_stride", PAGED_CASES)
 def test_native_mx_paged_noncontiguous_views(device, inner_layout, page_size, page_stride):
-    """Paged K/V stay zero-copy for MX, including a strided page axis."""
+    """Paged K/V stay zero-copy for MX, including BNBD and a strided page axis."""
     case = native_case(q_lengths=(65,), k_lengths=(257,), q_heads=4, kv_heads=2, seed=42)
-    out, lse = run_paged(
-        case,
-        device,
-        page_size=page_size,
-        inner_layout=inner_layout,
-        page_stride=page_stride,
+    q = case["qkv"][0].to(device)
+    k_cache, v_cache, table, capacity = paged_cache(
+        case, device, page_size=page_size, inner_layout=inner_layout, page_stride=page_stride
+    )
+    qs, ks, vs = padded_scales(case, device, capacity)
+    _assert_paged_adapter_zero_copy(q, k_cache, v_cache, table)
+    if inner_layout == "BNBD" or page_stride > 1:
+        assert not k_cache.is_contiguous() and not v_cache.is_contiguous()
+    seqused = torch.full((1,), 257, dtype=torch.int32, device=device)
+    out, lse = flash_attn_varlen_func(
+        q,
+        k_cache,
+        v_cache,
+        page_table=table,
+        seqused_k=seqused,
+        max_seqlen_k=257,
+        softmax_scale=default_scale(case),
+        mx_scale_q=qs,
+        mx_scale_k=ks,
+        mx_scale_v=vs,
+        return_lse=True,
     )
     assert_matches_golden(case, out, lse)
+
+    bf16_q, bf16_k, bf16_v, bf16_table = _decoded_paged_bf16(
+        case, device, page_size=page_size, inner_layout=inner_layout, page_stride=page_stride
+    )
+    bf16_out, bf16_lse = flash_attn_varlen_func(
+        bf16_q,
+        bf16_k,
+        bf16_v,
+        page_table=bf16_table,
+        seqused_k=seqused,
+        max_seqlen_k=257,
+        softmax_scale=default_scale(case),
+        return_lse=True,
+    )
+    torch.npu.synchronize()
+    assert bf16_out.shape == out.shape and bf16_out.dtype == out.dtype == torch.bfloat16
+    assert bf16_lse.shape == lse.shape and bf16_lse.dtype == lse.dtype == torch.float32
+    check(out.cpu(), bf16_out.cpu())
+    torch.testing.assert_close(lse.cpu(), bf16_lse.cpu(), atol=1e-3, rtol=1e-3)
 
 
 # ── B1: packed TND / varlen queries ─────────────────────────────────────────
@@ -635,7 +734,64 @@ TND_PAGED_CASES = [
     ("BNBD", 256, 2),
     ("BBND", 512, 1),
     ("BNBD", 1024, 1),
+    ("BBND", 256, 2),
+    ("BNBD", 512, 2),
 ]
+
+
+def _decoded_tnd_paged_bf16(case, device, *, page_size, inner_layout, page_stride):
+    """Decoded BF16 operands scattered like tnd_paged_cache (packed TND queries)."""
+    q_dense, k_dense, v_dense = decoded_inputs(case, dtype=torch.bfloat16)
+    lengths = case["k_lengths"]
+    batch = len(lengths)
+    kv_heads, dqk = k_dense.shape[1:]
+    dv = v_dense.shape[-1]
+    pages_per_batch = [(n + page_size - 1) // page_size for n in lengths]
+    max_pages = max(max(pages_per_batch), 1)
+    total_blocks = max(sum(pages_per_batch), 1)
+    if inner_layout == "BBND":
+        k_shape = (total_blocks * page_stride, page_size, kv_heads, dqk)
+        v_shape = (total_blocks * page_stride, page_size, kv_heads, dv)
+    else:
+        k_shape = (total_blocks * page_stride, kv_heads, page_size, dqk)
+        v_shape = (total_blocks * page_stride, kv_heads, page_size, dv)
+    k_base = torch.zeros(k_shape, dtype=torch.bfloat16)
+    v_base = torch.zeros(v_shape, dtype=torch.bfloat16)
+    k_view = k_base[::page_stride]
+    v_view = v_base[::page_stride]
+    table = torch.zeros((batch, max_pages), dtype=torch.int32)
+    next_block = 0
+    koff = 0
+    for b, length in enumerate(lengths):
+        pages = pages_per_batch[b]
+        table[b, :] = next_block
+        for token in range(length):
+            table[b, token // page_size] = next_block + token // page_size
+        if length:
+            kpad = torch.zeros((pages * page_size, kv_heads, dqk), dtype=torch.bfloat16)
+            vpad = torch.zeros((pages * page_size, kv_heads, dv), dtype=torch.bfloat16)
+            kpad[:length] = k_dense[koff : koff + length]
+            vpad[:length] = v_dense[koff : koff + length]
+            kp = kpad.reshape(pages, page_size, kv_heads, dqk)
+            vp = vpad.reshape(pages, page_size, kv_heads, dv)
+            sl = slice(next_block, next_block + pages)
+            if inner_layout == "BBND":
+                k_view[sl] = kp
+                v_view[sl] = vp
+            else:
+                k_view[sl] = kp.transpose(1, 2)
+                v_view[sl] = vp.transpose(1, 2)
+        next_block += pages
+        koff += length
+    k_base = k_base.to(device)
+    v_base = v_base.to(device)
+    if inner_layout == "BBND":
+        k_cache = k_base[::page_stride]
+        v_cache = v_base[::page_stride]
+    else:
+        k_cache = k_base[::page_stride].transpose(1, 2)
+        v_cache = v_base[::page_stride].transpose(1, 2)
+    return q_dense.to(device), k_cache, v_cache, table.to(device)
 
 
 @pytest.mark.parametrize("inner_layout,page_size,page_stride", TND_PAGED_CASES)
@@ -648,16 +804,51 @@ def test_native_mx_tnd_paged_noncontiguous_views(device, inner_layout, page_size
         kv_heads=2,
         seed=42,
     )
-    out, lse = run_tnd_paged(
-        case,
-        device,
-        page_size=page_size,
-        inner_layout=inner_layout,
-        page_stride=page_stride,
+    q, k_cache, v_cache, table, qs, ks, vs, seqused_k = tnd_paged_cache(
+        case, device, page_size=page_size, inner_layout=inner_layout, page_stride=page_stride
+    )
+    _assert_paged_adapter_zero_copy(q, k_cache, v_cache, table)
+    if inner_layout == "BNBD" or page_stride > 1:
+        assert not k_cache.is_contiguous() and not v_cache.is_contiguous()
+    out, lse = flash_attn_varlen_func(
+        q,
+        k_cache,
+        v_cache,
+        cu_seqlens_q=case["kwargs"]["cu_seqlens_q"].to(device),
+        max_seqlen_q=case["kwargs"]["max_seqlen_q"],
+        max_seqlen_k=case["kwargs"]["max_seqlen_k"],
+        page_table=table,
+        seqused_k=seqused_k,
+        softmax_scale=default_scale(case),
+        mx_scale_q=qs,
+        mx_scale_k=ks,
+        mx_scale_v=vs,
+        return_lse=True,
     )
     assert out.shape == (50, 4, 128) and out.dtype == torch.bfloat16
     assert lse.shape == (4, 50) and lse.dtype == torch.float32
     assert_matches_golden(case, out, lse)
+
+    bf16_q, bf16_k, bf16_v, bf16_table = _decoded_tnd_paged_bf16(
+        case, device, page_size=page_size, inner_layout=inner_layout, page_stride=page_stride
+    )
+    bf16_out, bf16_lse = flash_attn_varlen_func(
+        bf16_q,
+        bf16_k,
+        bf16_v,
+        cu_seqlens_q=case["kwargs"]["cu_seqlens_q"].to(device),
+        max_seqlen_q=case["kwargs"]["max_seqlen_q"],
+        max_seqlen_k=case["kwargs"]["max_seqlen_k"],
+        page_table=bf16_table,
+        seqused_k=seqused_k,
+        softmax_scale=default_scale(case),
+        return_lse=True,
+    )
+    torch.npu.synchronize()
+    assert bf16_out.shape == out.shape and bf16_out.dtype == torch.bfloat16
+    assert bf16_lse.shape == lse.shape and bf16_lse.dtype == torch.float32
+    check(out.cpu(), bf16_out.cpu())
+    torch.testing.assert_close(lse.cpu(), bf16_lse.cpu(), atol=1e-3, rtol=1e-3)
 
 
 @pytest.mark.parametrize(
@@ -1567,14 +1758,51 @@ def test_native_mx_rejects_unsupported_head_dim(device):
         )
 
 
-def test_native_mx_rejects_paged_bnsd(device):
-    """Paged KV is BSND-only for MX, with the exact BF16 FA4 950 rejection.
+def _capture_exception(fn):
+    with pytest.raises(Exception) as excinfo:
+        fn()
+    return excinfo.value
 
-    BF16 v4 rejects BNSD + page_table in mha_fwd.cpp; MX keeps the same legal
-    combinations, so the Python adapter returns the same message before scale
-    conversion and the C++ host is not reached.
+
+def _assert_same_runtime_error(bf16_fn, mx_fn, expected):
+    """BF16 FA4 950 and MX must reject with the same class and exact text."""
+    bf16_exc = _capture_exception(bf16_fn)
+    mx_exc = _capture_exception(mx_fn)
+    assert type(bf16_exc) is RuntimeError
+    assert type(mx_exc) is type(bf16_exc)
+    assert str(bf16_exc) == expected
+    assert str(mx_exc) == expected
+    return mx_exc
+
+
+def _bf16_paged_call(device, q, k_cache, v_cache, table, *, batch, kv_len, layout=fa._LAYOUT_BSND):
+    bf16_q = torch.zeros_like(q, dtype=torch.bfloat16)
+    bf16_k = torch.zeros_like(k_cache, dtype=torch.bfloat16)
+    bf16_v = torch.zeros_like(v_cache, dtype=torch.bfloat16)
+    seqused = torch.full((batch,), kv_len, dtype=torch.int32, device=device)
+    return fa._flash_attn_forward(
+        bf16_q,
+        bf16_k,
+        bf16_v,
+        seqused_k=seqused,
+        max_seqlen_k=kv_len,
+        page_table=table,
+        return_lse=True,
+        layout=layout,
+    )
+
+
+def test_native_mx_rejects_paged_bnsd(device):
+    """Paged + BNSD stays rejected exactly like BF16 FA4 950 (design doc 10.9).
+
+    BF16 v4 rejects BNSD + page_table in mha_fwd.cpp with a RuntimeError. MX
+    keeps the same legal combinations, so both the Python adapter and the raw
+    C++ host must raise the same RuntimeError and the exact same message.
     """
-    phrase = "BNSD layout requires rank-4, non-paged key/value tensors"
+    expected = (
+        "950 backend (v4) BNSD layout requires rank-4, non-paged key/value tensors with "
+        "the same (B, H, S, D) layout as the query"
+    )
     case = native_case(q_lengths=(65,), k_lengths=(129,), q_heads=4, kv_heads=2, seed=42)
     query = case["qkv"][0].to(device).transpose(1, 2).contiguous()
     key = case["qkv"][1].to(device).transpose(1, 2).contiguous()
@@ -1585,8 +1813,8 @@ def test_native_mx_rejects_paged_bnsd(device):
     bf16_q = torch.zeros_like(query, dtype=torch.bfloat16)
     bf16_k = torch.zeros_like(key, dtype=torch.bfloat16)
     bf16_v = torch.zeros_like(value, dtype=torch.bfloat16)
-    with pytest.raises(RuntimeError, match=phrase):
-        fa._flash_attn_forward(
+    _assert_same_runtime_error(
+        lambda: fa._flash_attn_forward(
             bf16_q,
             bf16_k,
             bf16_v,
@@ -1595,9 +1823,8 @@ def test_native_mx_rejects_paged_bnsd(device):
             page_table=table,
             return_lse=True,
             layout=fa._LAYOUT_BNSD,
-        )
-    with pytest.raises(ValueError, match=phrase):
-        fa._flash_attn_forward(
+        ),
+        lambda: fa._flash_attn_forward(
             query,
             key,
             value,
@@ -1609,7 +1836,51 @@ def test_native_mx_rejects_paged_bnsd(device):
             mx_scale_q=qs,
             mx_scale_k=ks,
             mx_scale_v=vs,
+        ),
+        expected,
+    )
+
+    # The raw pybind entry bypasses the Python adapter; the C++ host must
+    # enforce the same BNSD+paged rejection with the same class and text.
+    import flash_attn_npu_4_950 as ext
+
+    placeholder = torch.zeros(1, dtype=torch.uint8, device=device)
+    raw_exc = _capture_exception(
+        lambda: ext.fwd(
+            query,
+            key,
+            value,
+            qv=None,
+            out=None,
+            cu_seqlens_q=None,
+            cu_seqlens_k=None,
+            seqused_q=None,
+            seqused_k=seqused,
+            max_seqlen_q=None,
+            max_seqlen_k=129,
+            min_seqlen_k=None,
+            page_table=table,
+            gather_kv_indices=None,
+            softmax_scale=None,
+            causal=False,
+            window_size_left=-1,
+            window_size_right=-1,
+            softcap=0.0,
+            num_splits=0,
+            pack_gqa=None,
+            learnable_sink=None,
+            return_lse=True,
+            scheduler_metadata=None,
+            layout=fa._LAYOUT_BNSD,
+            q_descale=None,
+            k_descale=None,
+            v_descale=None,
+            mx_scale_q=placeholder,
+            mx_scale_k=placeholder,
+            mx_scale_v=placeholder,
         )
+    )
+    assert type(raw_exc) is RuntimeError and str(raw_exc) == expected
 
 
 def test_native_mx_rejects_ambiguous_scale_routes(device):
@@ -1683,174 +1954,213 @@ def _mx_paged_call(device, q, k_cache, v_cache, table, qs, ks, vs, *, batch, kv_
     )
 
 
+PAGE_SIZE_ERROR = "FlashAttention only supports page_block_size dimension 128 or 256 or 512 or 1024"
+
+
 @pytest.mark.parametrize("page_size", [1, 2, 3, 64])
 def test_native_mx_rejects_invalid_page_size(device, page_size):
-    """Only page sizes 128/256/512/1024 are legal for MX, matching BF16."""
+    """Only page sizes 128/256/512/1024 are legal, with the exact BF16 rejection."""
     q, k_cache, v_cache, table, qs, ks, vs = _mx_paged_inputs(device, page_size=page_size)
-    with pytest.raises(
-        RuntimeError,
-        match="FlashAttention only supports page_block_size dimension 128 or 256 or 512 or 1024",
-    ):
-        _mx_paged_call(device, q, k_cache, v_cache, table, qs, ks, vs, batch=1, kv_len=129)
+    _assert_same_runtime_error(
+        lambda: _bf16_paged_call(device, q, k_cache, v_cache, table, batch=1, kv_len=129),
+        lambda: _mx_paged_call(device, q, k_cache, v_cache, table, qs, ks, vs, batch=1, kv_len=129),
+        PAGE_SIZE_ERROR,
+    )
 
 
-def test_native_mx_rejects_invalid_page_table_dtype(device):
+@pytest.mark.parametrize(
+    "dtype", [torch.int64, torch.int8, torch.float32], ids=["int64", "int8", "float32"]
+)
+def test_native_mx_rejects_invalid_page_table_dtype(device, dtype):
+    expected = "page_table must have dtype int32"
     q, k_cache, v_cache, table, qs, ks, vs = _mx_paged_inputs(device)
-    with pytest.raises(RuntimeError, match="page_table must have dtype int32"):
-        _mx_paged_call(
-            device,
-            q,
-            k_cache,
-            v_cache,
-            table.to(torch.int64),
-            qs,
-            ks,
-            vs,
-            batch=1,
-            kv_len=129,
-        )
+    bad_table = table.to(dtype)
+    _assert_same_runtime_error(
+        lambda: _bf16_paged_call(device, q, k_cache, v_cache, bad_table, batch=1, kv_len=129),
+        lambda: _mx_paged_call(
+            device, q, k_cache, v_cache, bad_table, qs, ks, vs, batch=1, kv_len=129
+        ),
+        expected,
+    )
 
 
 def test_native_mx_rejects_cpu_page_table(device):
+    expected = "page_table must be on the same NPU device as query"
     q, k_cache, v_cache, table, qs, ks, vs = _mx_paged_inputs(device)
-    with pytest.raises(RuntimeError, match="page_table must be on the same NPU device as query"):
-        _mx_paged_call(device, q, k_cache, v_cache, table.cpu(), qs, ks, vs, batch=1, kv_len=129)
+    cpu_table = table.cpu()
+    _assert_same_runtime_error(
+        lambda: _bf16_paged_call(device, q, k_cache, v_cache, cpu_table, batch=1, kv_len=129),
+        lambda: _mx_paged_call(
+            device, q, k_cache, v_cache, cpu_table, qs, ks, vs, batch=1, kv_len=129
+        ),
+        expected,
+    )
 
 
 def test_native_mx_rejects_rank3_page_table(device):
+    """MX enforces rank-2 page_table per design doc 10.8 D2.
+
+    BF16 950's host has no rank-2 check and accepts a rank-3 page_table; the MX
+    host adds the explicit rank-2 rejection with its fixed text.
+    """
+    expected = "page_table must be rank 2"
     q, k_cache, v_cache, table, qs, ks, vs = _mx_paged_inputs(device)
-    with pytest.raises(RuntimeError, match="page_table must be rank 2"):
-        _mx_paged_call(
-            device,
-            q,
-            k_cache,
-            v_cache,
-            table.unsqueeze(0),
-            qs,
-            ks,
-            vs,
-            batch=1,
-            kv_len=129,
+    bad_table = table.unsqueeze(0)
+    exc = _capture_exception(
+        lambda: _mx_paged_call(
+            device, q, k_cache, v_cache, bad_table, qs, ks, vs, batch=1, kv_len=129
         )
+    )
+    assert type(exc) is RuntimeError and str(exc) == expected
 
 
 def test_native_mx_rejects_page_table_batch_mismatch(device):
+    expected = "page_table batch dimension must match query batch size"
     q, k_cache, v_cache, table, qs, ks, vs = _mx_paged_inputs(device, batch=2)
-    with pytest.raises(
-        RuntimeError, match="page_table batch dimension must match query batch size"
-    ):
-        _mx_paged_call(
-            device,
-            q,
-            k_cache,
-            v_cache,
-            table[:1],
-            qs,
-            ks,
-            vs,
-            batch=2,
-            kv_len=129,
-        )
+    bad_table = table[:1]
+    _assert_same_runtime_error(
+        lambda: _bf16_paged_call(device, q, k_cache, v_cache, bad_table, batch=2, kv_len=129),
+        lambda: _mx_paged_call(
+            device, q, k_cache, v_cache, bad_table, qs, ks, vs, batch=2, kv_len=129
+        ),
+        expected,
+    )
 
 
 def test_native_mx_rejects_dim0_strided_page_table(device):
     """A stride(-1)==1 table with a strided batch axis must reach C++ and fail."""
+    expected = "page_table must be contiguous"
     q, k_cache, v_cache, table, qs, ks, vs = _mx_paged_inputs(device, batch=2)
     base = torch.zeros((4, table.shape[1]), dtype=torch.int32, device=device)
     base[::2].copy_(table)
     strided = base[::2]
     assert strided.stride(-1) == 1 and not strided.is_contiguous()
-    with pytest.raises(RuntimeError, match="page_table must be contiguous"):
-        _mx_paged_call(
-            device,
-            q,
-            k_cache,
-            v_cache,
-            strided,
-            qs,
-            ks,
-            vs,
-            batch=2,
-            kv_len=129,
-        )
+    _assert_same_runtime_error(
+        lambda: _bf16_paged_call(device, q, k_cache, v_cache, strided, batch=2, kv_len=129),
+        lambda: _mx_paged_call(
+            device, q, k_cache, v_cache, strided, qs, ks, vs, batch=2, kv_len=129
+        ),
+        expected,
+    )
 
 
 def test_native_mx_does_not_canonicalize_noncontiguous_page_table(device):
-    """The MX adapter must not silently copy a stride(-1)!=1 page_table."""
+    """The MX adapter must not silently copy a stride(-1)!=1 page_table.
+
+    BF16's Python adapter canonicalizes this view through _maybe_contiguous; MX
+    bypasses that canonicalization per design doc 10.8 D2 and lets the host
+    reject it with the shared contiguous error text.
+    """
+    expected = "page_table must be contiguous"
     q, k_cache, v_cache, table, qs, ks, vs = _mx_paged_inputs(device, batch=2)
     strided = table.t().contiguous().t()
     assert strided.stride(-1) != 1 and not strided.is_contiguous()
-    with pytest.raises(RuntimeError, match="page_table must be contiguous"):
-        _mx_paged_call(
-            device,
-            q,
-            k_cache,
-            v_cache,
-            strided,
-            qs,
-            ks,
-            vs,
-            batch=2,
-            kv_len=129,
+    exc = _capture_exception(
+        lambda: _mx_paged_call(
+            device, q, k_cache, v_cache, strided, qs, ks, vs, batch=2, kv_len=129
         )
+    )
+    assert type(exc) is RuntimeError and str(exc) == expected
 
 
 def test_native_mx_rejects_empty_paged_blocks(device):
+    expected = "paged KV cache and page_table must contain at least one block"
     q, k_cache, v_cache, table, qs, ks, vs = _mx_paged_inputs(device)
-    with pytest.raises(
-        RuntimeError, match="paged KV cache and page_table must contain at least one block"
-    ):
-        _mx_paged_call(
-            device,
-            q,
-            k_cache[:0],
-            v_cache[:0],
-            table[:, :0],
-            qs,
-            ks,
-            vs,
-            batch=1,
-            kv_len=129,
-        )
+    empty_k, empty_v, empty_table = k_cache[:0], v_cache[:0], table[:, :0]
+    _assert_same_runtime_error(
+        lambda: _bf16_paged_call(device, q, empty_k, empty_v, empty_table, batch=1, kv_len=129),
+        lambda: _mx_paged_call(
+            device, q, empty_k, empty_v, empty_table, qs, ks, vs, batch=1, kv_len=129
+        ),
+        expected,
+    )
 
 
 @pytest.mark.parametrize(
     "variant, match",
     [
-        (
-            "page-size-64",
-            "FlashAttention only supports page_block_size dimension 128 or 256 or 512 or 1024",
-        ),
-        ("rank-3", "page_table must be rank 2"),
+        ("page-size-1", PAGE_SIZE_ERROR),
+        ("page-size-2", PAGE_SIZE_ERROR),
+        ("page-size-3", PAGE_SIZE_ERROR),
+        ("page-size-64", PAGE_SIZE_ERROR),
+        ("cpu-table", "page_table must be on the same NPU device as query"),
         ("dtype-int64", "page_table must have dtype int32"),
+        ("dtype-int8", "page_table must have dtype int32"),
+        ("dtype-float32", "page_table must have dtype int32"),
+        ("dim0-strided", "page_table must be contiguous"),
+        ("rank-3", "page_table must be rank 2"),
         ("non-contiguous", "page_table must be contiguous"),
+        ("batch-mismatch", "page_table batch dimension must match query batch size"),
+        ("empty-blocks", "paged KV cache and page_table must contain at least one block"),
     ],
 )
 def test_native_mx_empty_query_still_validates_paged_inputs(device, variant, match):
-    """D1/D2 checks run before the seqlen_q == 0 early return."""
-    batch = 2 if variant == "non-contiguous" else 1
-    page_size = 64 if variant == "page-size-64" else 128
+    """D1/D2 checks run before the seqlen_q == 0 early return.
+
+    BF16-enforced checks are also compared for exact class/text. Rank-3 is
+    accepted by BF16 but rejected by MX per 10.8 D2, and BF16 canonicalizes a
+    stride(-1)!=1 table while MX rejects it without canonicalization.
+    """
+    batch = 2 if variant in {"dim0-strided", "non-contiguous", "batch-mismatch"} else 1
+    page_size = int(variant.split("-")[-1]) if variant.startswith("page-size-") else 128
     q, k_cache, v_cache, table, qs, ks, vs = _mx_paged_inputs(
         device, batch=batch, page_size=page_size
     )
-    if variant == "rank-3":
-        table = table.unsqueeze(0)
+    empty_k, empty_v = k_cache, v_cache
+    if variant == "cpu-table":
+        table = table.cpu()
     elif variant == "dtype-int64":
         table = table.to(torch.int64)
+    elif variant == "dtype-int8":
+        table = table.to(torch.int8)
+    elif variant == "dtype-float32":
+        table = table.to(torch.float32)
+    elif variant == "dim0-strided":
+        base = torch.zeros((2 * batch, table.shape[1]), dtype=torch.int32, device=device)
+        base[::2].copy_(table)
+        table = base[::2]
+        assert table.stride(-1) == 1 and not table.is_contiguous()
+    elif variant == "rank-3":
+        table = table.unsqueeze(0)
     elif variant == "non-contiguous":
         table = table.t().contiguous().t()
-    with pytest.raises(RuntimeError, match=match):
-        _mx_paged_call(
+        assert table.stride(-1) != 1 and not table.is_contiguous()
+    elif variant == "batch-mismatch":
+        table = table[:1]
+    elif variant == "empty-blocks":
+        empty_k, empty_v = k_cache[:0], v_cache[:0]
+        table = table[:, :0]
+
+    def mx_call():
+        return _mx_paged_call(
             device,
             q[:, :0],
-            k_cache,
-            v_cache,
+            empty_k,
+            empty_v,
             table,
             qs[:, :0],
             ks,
             vs,
             batch=batch,
             kv_len=129,
+        )
+
+    if variant in {"rank-3", "non-contiguous"}:
+        exc = _capture_exception(mx_call)
+        assert type(exc) is RuntimeError and str(exc) == match
+    else:
+        _assert_same_runtime_error(
+            lambda: _bf16_paged_call(
+                device,
+                q[:, :0],
+                empty_k,
+                empty_v,
+                table,
+                batch=batch,
+                kv_len=129,
+            ),
+            mx_call,
+            match,
         )
 
 
@@ -2314,13 +2624,14 @@ def test_native_mx_empty_query_preallocated_out(device):
         )
 
 
-def test_native_mx_empty_query_paged_kv(device):
+@pytest.mark.parametrize("page_size", [128, 256, 512, 1024])
+def test_native_mx_empty_query_paged_kv(device, page_size):
     """Paged KV with a zero-length query takes the same early return."""
     case = native_case(
         q_lengths=(64,), k_lengths=(129,), q_heads=4, kv_heads=2, dim=128, dim_v=128, seed=42
     )
     q = case["qkv"][0].to(device)[:, :0]
-    k_cache, v_cache, table, capacity = paged_cache(case, device, page_size=128)
+    k_cache, v_cache, table, capacity = paged_cache(case, device, page_size=page_size)
     qs, ks, vs = padded_scales(case, device, capacity)
     qs = qs[:, :0]
     seqused = torch.full((1,), 129, dtype=torch.int32, device=device)

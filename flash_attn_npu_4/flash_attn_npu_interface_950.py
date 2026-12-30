@@ -258,7 +258,9 @@ def _to_native_mx_scales(
     if name is None:
         raise ValueError(f"950 backend (v4) received an unsupported layout code ({layout})")
     if page_table is not None and name == "BNSD":
-        raise ValueError(
+        # Match the BF16 FA4 950 host: same RuntimeError and exact same text
+        # (design doc 10.9: paged+BNSD stays rejected, no mode-specific class).
+        raise RuntimeError(
             "950 backend (v4) BNSD layout requires rank-4, non-paged key/value tensors with "
             "the same (B, H, S, D) layout as the query"
         )
