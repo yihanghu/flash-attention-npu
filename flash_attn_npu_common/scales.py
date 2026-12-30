@@ -354,7 +354,10 @@ def to_native_scale(scale, *, layout, role):
         raise ValueError(f"{layout} {role} scales must be rank {expected_dim}")
     if layout != "BSND":
         return scale
-    return scale.permute(0, 2, 1, *range(3, scale.dim())).contiguous()
+    # View as uint8 before the layout copy: NPU has no float8_e8m0fnu copy
+    # (AICPU Transpose rejects the dtype), while a byte view moves the exact
+    # same bytes through the supported uint8 kernel.
+    return scale.view(torch.uint8).permute(0, 2, 1, *range(3, scale.dim())).contiguous()
 
 
 def to_native_block_scales(scales, *, layout, v_head_dim=None):
@@ -395,7 +398,7 @@ def pad_qk_scale_pairs(scale, *, head_dim, fill=E8M0_ONE):
     slots = scale.shape[-2] * scale.shape[-1]
     if used >= slots:
         return scale
-    result = scale.contiguous().view(torch.uint8).clone()
+    result = scale.view(torch.uint8).contiguous().clone()
     flat = result.reshape(*result.shape[:-2], slots)
     flat[..., used:] = fill
     return result
@@ -418,7 +421,7 @@ def pad_v_scale_groups(scale, *, seqlen, fill=E8M0_ONE):
     groups, pair = scale.shape[-3], scale.shape[-1]
     if used >= groups * pair:
         return scale
-    result = scale.contiguous().view(torch.uint8).clone()
+    result = scale.view(torch.uint8).contiguous().clone()
     # Slot ``p * pair + j`` covers keys ``[32 * slot, 32 * slot + 32)``, so the
     # padding slots are the trailing key groups plus (when ``used`` is not a
     # multiple of ``pair``) the trailing slots of one group row. Fill them with
@@ -457,7 +460,7 @@ def pad_v_scale_columns(scale, *, head_dim_v, align=MX_V_COLUMN_ALIGN, fill=E8M0
     if head_dim_v % align == 0:
         return scale
     aligned = -(-head_dim_v // align) * align
-    result = scale.contiguous().view(torch.uint8)
+    result = scale.view(torch.uint8).contiguous()
     tail_shape = list(result.shape)
     tail_shape[-2] = aligned - head_dim_v
     tail = torch.full(tail_shape, fill, dtype=result.dtype, device=result.device)

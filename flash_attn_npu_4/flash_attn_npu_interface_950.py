@@ -226,66 +226,131 @@ def _prepare_forward_qkv(q, k, v, page_table, *, append_kv, native_mx=False):
     return q, k.contiguous(), v.contiguous()
 
 
-_MX_LAYOUT_NAMES = {_LAYOUT_BSND: "BSND", _LAYOUT_BNSD: "BNSD"}
+_MX_LAYOUT_NAMES = {
+    _LAYOUT_TND: "TND",
+    _LAYOUT_BSND: "BSND",
+    _LAYOUT_BNSD: "BNSD",
+}
 
 
-def _to_native_mx_scales(q, k, v, *, layout, page_table, mx_scale_q, mx_scale_k, mx_scale_v):
+def _to_native_mx_scales(
+    q, k, v, *, layout, page_table, mx_scale_q, mx_scale_k, mx_scale_v, cu_seqlens_q=None
+):
     """Convert public E8M0 block scales into the native head-major MX form.
 
     The native MX host walks contiguous uint8 buffers shaped
-    ``[B, H, S, G, 2]`` (Q/K) and ``[B, H, P, Dv, 2]`` (V), so the public
-    ``BlockScales`` layout is permuted here (``BSND`` only; ``BNSD`` is already
-    head-major). Padding-only E8M0 slots are filled with ``1.0`` so a
-    caller-supplied ``NaN`` byte can never reach the zero-padded data, while the
-    V column padding to ``DvPad`` stays in C++ (the host accepts either ``Dv``
-    or ``DvPad`` columns and zero-fills the canonical tail itself).
+    ``[B, H, S, G, 2]`` (Q/K), ``[T, H, G, 2]`` (packed TND Q/K) and
+    ``[B, H, P, Dv, 2]`` / ``[capacity, H, Dv, 2]`` (V), so the public
+    ``BlockScales`` layout is permuted here (``BSND`` only; ``BNSD`` and
+    ``TND`` are already head-major). Padding-only E8M0 slots are filled with
+    ``1.0`` so a caller-supplied ``NaN`` byte can never reach the zero-padded
+    data, while the V column padding to ``DvPad`` stays in C++ (the host
+    accepts either ``Dv`` or ``DvPad`` columns and zero-fills the canonical
+    tail itself).
 
     Paged K/V scales follow the logical sequence layout of
     :mod:`flash_attn_npu_common.mxfp8_utils` and are independent of
     ``page_table``: the data is gathered by the host, the scales are not.
+    Paged K/V scale caches are always logical BSND, including when the query
+    is packed TND, so their batch size comes from ``cu_seqlens_q``.
     """
     name = _MX_LAYOUT_NAMES.get(layout)
     if name is None:
-        raise ValueError("native MXFP8 supports the dense BSND and BNSD layouts only")
-    if page_table is not None and name != "BSND":
-        raise ValueError("native MXFP8 does not support paged KV with the BNSD layout")
+        raise ValueError(f"950 backend (v4) received an unsupported layout code ({layout})")
+    if page_table is not None and name == "BNSD":
+        raise ValueError(
+            "950 backend (v4) BNSD layout requires rank-4, non-paged key/value tensors with "
+            "the same (B, H, S, D) layout as the query"
+        )
+    is_varlen_q = cu_seqlens_q is not None
+    if (name == "TND") != is_varlen_q:
+        raise ValueError(
+            "950 backend (v4) layout code conflicts with cu_seqlens_q: TND requires it, "
+            "BSND and BNSD forbid it"
+        )
+    if name == "TND":
+        if q.dim() != 3:
+            raise ValueError("query must be rank 3 in TND layout")
+        expected_kv_dim = 3 if page_table is None else 4
+    else:
+        if q.dim() != 4:
+            raise ValueError("query must be rank 4 in BSND layout")
+        expected_kv_dim = 4
+    if k.dim() != expected_kv_dim or v.dim() != expected_kv_dim:
+        raise ValueError(f"key and value must both be rank {expected_kv_dim}")
     _require_fp8_qkv(q, k, v)
     _require_mx_scale_tensors((mx_scale_q, mx_scale_k, mx_scale_v), device=q.device)
     _require_inference_only(q, k, v, mx_scale_q, mx_scale_k, mx_scale_v)
     dqk, dv = q.shape[-1], v.shape[-1]
     _require_supported_head_dims(dqk, dv)
 
+    kv_scale_layout = name
+    v_pad_groups = True
     if page_table is None:
-        expected = _expected_block_scale_shapes(q, k, v, layout=name)
-        kv_capacity = mx_scale_k.shape[1] if name == "BSND" else mx_scale_k.shape[2]
+        if name == "TND":
+            expected_q, expected_k, expected_v = _expected_block_scale_shapes(q, k, v, layout="TND")
+            kv_capacity = mx_scale_k.shape[1]
+            v_pad_groups = False
+        else:
+            expected = _expected_block_scale_shapes(q, k, v, layout=name)
+            kv_capacity = mx_scale_k.shape[1] if name == "BSND" else mx_scale_k.shape[2]
     else:
         # Paged K/V are [page, token, head, dim]; the scale caches stay in the
-        # logical sequence layout, so the capacity comes from the K scale.
+        # logical sequence layout (always BSND for MX), so the capacity comes
+        # from the K scale and the batch comes from the query layout.
+        if name == "TND":
+            batch = cu_seqlens_q.numel() - 1
+        else:
+            batch = q.shape[0]
         kv_capacity = mx_scale_k.shape[1]
         expected_k, expected_v = _expected_paged_logical_scale_shapes(
-            q.shape[0], kv_capacity, k.shape[2], dqk, dv, layout=name
+            batch, kv_capacity, k.shape[2], dqk, dv, layout="BSND"
         )
-        expected = (
-            (q.shape[0], q.shape[1], q.shape[2], _scale_pairs(dqk), _MX_PAIR),
-            expected_k,
-            expected_v,
+        q_shape = (
+            (q.shape[0], q.shape[1], _scale_pairs(dqk), _MX_PAIR)
+            if name == "TND"
+            else (q.shape[0], q.shape[1], q.shape[2], _scale_pairs(dqk), _MX_PAIR)
         )
+        expected = (q_shape, expected_k, expected_v)
+        kv_scale_layout = "BSND"
 
-    for scale, want, role in zip((mx_scale_q, mx_scale_k, mx_scale_v), expected, ("q", "k", "v")):
-        if tuple(scale.shape) != tuple(want):
+    if name == "TND" and page_table is None:
+        for scale, want, role in zip(
+            (mx_scale_q, mx_scale_k), (expected_q, expected_k), ("q", "k")
+        ):
+            if tuple(scale.shape) != tuple(want):
+                raise ValueError(
+                    f"native MXFP8 {role} scale shape must be {tuple(want)}, got {tuple(scale.shape)}"
+                )
+        v_shape = tuple(mx_scale_v.shape)
+        want_v = tuple(expected_v)
+        if len(v_shape) != 4 or v_shape[1:] != want_v[1:] or v_shape[0] < want_v[0]:
             raise ValueError(
-                f"native MXFP8 {role} scale shape must be {tuple(want)}, got {tuple(scale.shape)}"
+                f"native MXFP8 v scale shape must be [capacity>= {want_v[0]}, {want_v[1]}, "
+                f"{want_v[2]}, 2] with any capacity >= {want_v[0]} covering the packed keys, "
+                f"got {v_shape}"
             )
+    else:
+        for scale, want, role in zip(
+            (mx_scale_q, mx_scale_k, mx_scale_v), expected, ("q", "k", "v")
+        ):
+            if tuple(scale.shape) != tuple(want):
+                raise ValueError(
+                    f"native MXFP8 {role} scale shape must be {tuple(want)}, got {tuple(scale.shape)}"
+                )
 
     q_native = _canonicalize_scale(
         _pad_qk_scale_pairs(_to_native_scale(mx_scale_q, layout=name, role="q"), head_dim=dqk)
     )
     k_native = _canonicalize_scale(
-        _pad_qk_scale_pairs(_to_native_scale(mx_scale_k, layout=name, role="k"), head_dim=dqk)
+        _pad_qk_scale_pairs(
+            _to_native_scale(mx_scale_k, layout=kv_scale_layout, role="k"), head_dim=dqk
+        )
     )
-    v_native = _canonicalize_scale(
-        _pad_v_scale_groups(_to_native_scale(mx_scale_v, layout=name, role="v"), seqlen=kv_capacity)
-    )
+    v_scale_native = _to_native_scale(mx_scale_v, layout=kv_scale_layout, role="v")
+    if v_pad_groups:
+        v_scale_native = _pad_v_scale_groups(v_scale_native, seqlen=kv_capacity)
+    v_native = _canonicalize_scale(v_scale_native)
     return q_native, k_native, v_native
 
 
@@ -580,6 +645,7 @@ def _flash_attn_forward(
             mx_scale_q=mx_scale_q,
             mx_scale_k=mx_scale_k,
             mx_scale_v=mx_scale_v,
+            cu_seqlens_q=cu_seqlens_q,
         )
 
     out_t, softmax_lse = flash_attn_npu_4_950.fwd(

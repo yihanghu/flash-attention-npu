@@ -32,6 +32,7 @@ from tests.catlass_dsl.mxfp8_reference import check_quantized_lse  # noqa: E402
 from tests.catlass_dsl.test_utils import check  # noqa: E402
 from tests.common.mxfp8_native_utils import (  # noqa: E402
     assert_matches_golden,
+    compact_tnd_case,
     crafted_case,
     golden,
     native_case,
@@ -41,6 +42,10 @@ from tests.common.mxfp8_native_utils import (  # noqa: E402
     run_dense,
     run_dsl,
     run_paged,
+    run_tnd,
+    run_tnd_paged,
+    tnd_case,
+    tnd_used_row_index,
 )
 
 pytestmark = pytest.mark.usefixtures("fp8_cpu_threads")
@@ -233,6 +238,550 @@ def test_native_mx_paged_noncontiguous_views(device, inner_layout, page_size, pa
         page_stride=page_stride,
     )
     assert_matches_golden(case, out, lse)
+
+
+# ── B1: packed TND / varlen queries ─────────────────────────────────────────
+
+TND_CASES = [
+    dict(
+        id="packed",
+        q_lengths=(17, 33),
+        k_lengths=(65, 129),
+        q_heads=4,
+        kv_heads=2,
+        options={},
+        reference={},
+    ),
+    dict(
+        id="equal",
+        q_lengths=(64, 64),
+        k_lengths=(128, 128),
+        q_heads=4,
+        kv_heads=2,
+        options={},
+        reference={},
+    ),
+    dict(
+        id="causal",
+        q_lengths=(33, 65),
+        k_lengths=(65, 129),
+        q_heads=4,
+        kv_heads=2,
+        options={"causal": True},
+        reference={"causal": True},
+    ),
+    dict(
+        id="softcap",
+        q_lengths=(17, 33),
+        k_lengths=(65, 129),
+        q_heads=4,
+        kv_heads=2,
+        options={"softcap": 2.0},
+        reference={"softcap": 2.0},
+    ),
+    dict(
+        id="window",
+        q_lengths=(17, 33),
+        k_lengths=(65, 129),
+        q_heads=4,
+        kv_heads=2,
+        options={"window_size": (33, 17)},
+        reference={"window_size": (33, 17)},
+    ),
+    dict(
+        id="mqa",
+        q_lengths=(17, 33),
+        k_lengths=(65, 129),
+        q_heads=4,
+        kv_heads=1,
+        options={},
+        reference={},
+    ),
+    dict(
+        id="mha",
+        q_lengths=(17, 33),
+        k_lengths=(65, 129),
+        q_heads=2,
+        kv_heads=2,
+        options={},
+        reference={},
+    ),
+    dict(
+        id="zero-first",
+        q_lengths=(0, 17, 33),
+        k_lengths=(0, 65, 129),
+        q_heads=4,
+        kv_heads=2,
+        options={},
+        reference={},
+    ),
+    dict(
+        id="zero-middle",
+        q_lengths=(17, 0, 33),
+        k_lengths=(65, 0, 129),
+        q_heads=4,
+        kv_heads=2,
+        options={},
+        reference={},
+    ),
+    dict(
+        id="zero-last",
+        q_lengths=(17, 33, 0),
+        k_lengths=(65, 129, 0),
+        q_heads=4,
+        kv_heads=2,
+        options={},
+        reference={},
+    ),
+    dict(
+        id="zero-kv",
+        q_lengths=(17, 33),
+        k_lengths=(65, 0),
+        q_heads=4,
+        kv_heads=2,
+        options={},
+        reference={},
+    ),
+]
+
+
+@pytest.mark.parametrize("spec", TND_CASES, ids=[spec["id"] for spec in TND_CASES])
+def test_native_mx_tnd_packed_matches_golden(device, spec):
+    """Packed TND (including zero-length sequences and empty KV) vs the CPU golden."""
+    case = tnd_case(
+        q_lengths=spec["q_lengths"],
+        k_lengths=spec["k_lengths"],
+        q_heads=spec["q_heads"],
+        kv_heads=spec["kv_heads"],
+        seed=42,
+    )
+    out, lse = run_tnd(case, device, **spec["options"])
+    total_q = sum(spec["q_lengths"])
+    assert out.shape == (total_q, spec["q_heads"], 128)
+    assert out.dtype == torch.bfloat16
+    assert lse.shape == (spec["q_heads"], total_q)
+    assert lse.dtype == torch.float32
+    assert_matches_golden(case, out, lse, **spec["reference"])
+
+
+def test_native_mx_tnd_seqused_k_route_modes(device):
+    """cu_seqlens_k only, seqused_k only, and both full-length routes agree."""
+    case = tnd_case(q_lengths=(17, 33), k_lengths=(65, 129), q_heads=4, kv_heads=2, seed=42)
+    lengths = torch.tensor(case["k_lengths"], dtype=torch.int32, device=device)
+    for kwargs in (
+        dict(cu_seqlens_k=True),
+        dict(cu_seqlens_k=True, seqused_k=lengths),
+        dict(cu_seqlens_k=False, seqused_k=lengths),
+    ):
+        out, lse = run_tnd(case, device, **kwargs)
+        assert out.shape == (sum(case["q_lengths"]), 4, 128)
+        assert_matches_golden(case, out, lse)
+
+
+def _assert_tnd_used_rows_match_compact_golden(
+    case, device, *, used_q, used_k, options=None, reference_options=None
+):
+    options = {} if options is None else options
+    reference_options = {} if reference_options is None else reference_options
+    seqused_q = (
+        torch.tensor(used_q, dtype=torch.int32, device=device)
+        if tuple(used_q) != tuple(case["q_lengths"])
+        else None
+    )
+    seqused_k = (
+        torch.tensor(used_k, dtype=torch.int32, device=device)
+        if tuple(used_k) != tuple(case["k_lengths"])
+        else None
+    )
+    out, lse = run_tnd(case, device, seqused_q=seqused_q, seqused_k=seqused_k, **options)
+    compact = compact_tnd_case(case, used_q, used_k)
+    expected, expected_lse = golden(compact, **reference_options)
+    rows = tnd_used_row_index(case, used_q)
+    check(out.cpu()[rows], expected)
+    check_quantized_lse(lse.cpu()[:, rows], expected_lse)
+    return out, lse, compact, expected, expected_lse
+
+
+def test_native_mx_tnd_seqused_k_truncation_keeps_full_region_v_scale_offsets(device):
+    """seqused_k truncation must not shift the next sequence's V-scale group base.
+
+    The caller's packed V-scale buffer restarts groups at each allocated
+    sequence region (cu_seqlens_k), so sequence 1 starts at ceil(100/64)=2 even
+    though sequence 0 only uses 60 keys (one group).
+    """
+    case = tnd_case(q_lengths=(65, 33), k_lengths=(100, 129), q_heads=4, kv_heads=2, seed=42)
+    _assert_tnd_used_rows_match_compact_golden(case, device, used_q=(32, 0), used_k=(60, 129))
+
+
+SEQUSED_Q_MASK_CASES = [
+    ({}, {}),
+    ({"causal": True}, {"causal": True}),
+    ({"window_size": (33, 17)}, {"window_size": (33, 17)}),
+]
+
+
+@pytest.mark.parametrize(
+    "options,reference_options",
+    SEQUSED_Q_MASK_CASES,
+    ids=["plain", "causal", "window"],
+)
+def test_native_mx_tnd_seqused_q_used_rows_match_compact_golden(device, options, reference_options):
+    case = tnd_case(q_lengths=(65, 33), k_lengths=(100, 129), q_heads=2, kv_heads=1, seed=42)
+    _assert_tnd_used_rows_match_compact_golden(
+        case,
+        device,
+        used_q=(32, 0),
+        used_k=(70, 129),
+        options=options,
+        reference_options=reference_options,
+    )
+
+
+def _raw_tnd_mx_call(
+    case,
+    device,
+    *,
+    native=None,
+    out=None,
+    seqused_q=None,
+    max_seqlen_q=None,
+    max_seqlen_k=None,
+):
+    """Call the raw pybind entry on a packed TND case (only route reaching out_)."""
+    import flash_attn_npu_4_950 as ext
+
+    q, k, v = (t.to(device) for t in case["qkv"])
+    cu_q = case["kwargs"]["cu_seqlens_q"].to(device)
+    cu_k = case["kwargs"]["cu_seqlens_k"].to(device)
+    if native is None:
+        qs, ks, vs = public_scales(case, device)
+        native = fa._to_native_mx_scales(
+            q,
+            k,
+            v,
+            layout=fa._LAYOUT_TND,
+            page_table=None,
+            mx_scale_q=qs,
+            mx_scale_k=ks,
+            mx_scale_v=vs,
+            cu_seqlens_q=cu_q,
+        )
+    native_q, native_k, native_v = native
+    return ext.fwd(
+        q,
+        k,
+        v,
+        qv=None,
+        out=out,
+        cu_seqlens_q=cu_q,
+        cu_seqlens_k=cu_k,
+        seqused_q=seqused_q,
+        seqused_k=None,
+        max_seqlen_q=(case["kwargs"]["max_seqlen_q"] if max_seqlen_q is None else max_seqlen_q),
+        max_seqlen_k=(case["kwargs"]["max_seqlen_k"] if max_seqlen_k is None else max_seqlen_k),
+        min_seqlen_k=None,
+        page_table=None,
+        gather_kv_indices=None,
+        softmax_scale=None,
+        causal=False,
+        window_size_left=-1,
+        window_size_right=-1,
+        softcap=0.0,
+        num_splits=0,
+        pack_gqa=None,
+        learnable_sink=None,
+        return_lse=True,
+        scheduler_metadata=None,
+        layout=fa._LAYOUT_TND,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
+        mx_scale_q=native_q,
+        mx_scale_k=native_k,
+        mx_scale_v=native_v,
+    )
+
+
+def test_native_mx_tnd_seqused_q_writes_used_rows_and_leaves_unused_rows(device):
+    """A poisoned preallocated out_ keeps its bytes on every unused Q row."""
+    case = tnd_case(q_lengths=(65, 33), k_lengths=(65, 33), q_heads=2, kv_heads=1, seed=42)
+    used_q = (32, 0)
+    seqused_q = torch.tensor(used_q, dtype=torch.int32, device=device)
+    total_q = sum(case["q_lengths"])
+    out_pre = torch.full((total_q, 2, 128), 7.0, dtype=torch.bfloat16, device=device)
+    result = _raw_tnd_mx_call(case, device, out=out_pre, seqused_q=seqused_q)
+    out, lse = result[0], result[1]
+    assert out.data_ptr() == out_pre.data_ptr(), "out_ must be returned as-is"
+
+    compact = compact_tnd_case(case, used_q, case["k_lengths"])
+    expected, expected_lse = golden(compact)
+    rows = tnd_used_row_index(case, used_q)
+    check(out.cpu()[rows], expected)
+    check_quantized_lse(lse.cpu()[:, rows], expected_lse)
+
+    unused = [r for r in range(total_q) if r not in set(rows.tolist())]
+    unused_t = torch.tensor(unused, dtype=torch.long)
+    assert len(unused) == total_q - sum(used_q)
+    assert torch.equal(
+        out.cpu()[unused_t],
+        torch.full((len(unused), 2, 128), 7.0, dtype=torch.bfloat16),
+    )
+
+
+def test_native_mx_tnd_seqused_q_matches_bf16_contract(device):
+    """BF16 FA4 950 and MX report the same packed output/LSE shapes and dtypes."""
+    case = tnd_case(q_lengths=(65, 33), k_lengths=(65, 33), q_heads=2, kv_heads=1, seed=42)
+    used_q = (32, 0)
+    seqused_q = torch.tensor(used_q, dtype=torch.int32, device=device)
+    mx_out, mx_lse = run_tnd(case, device, seqused_q=seqused_q)
+
+    cu_q = case["kwargs"]["cu_seqlens_q"].to(device)
+    cu_k = case["kwargs"]["cu_seqlens_k"].to(device)
+    q = torch.randn((sum(case["q_lengths"]), 2, 128), dtype=torch.bfloat16, device=device)
+    k = torch.randn((sum(case["k_lengths"]), 1, 128), dtype=torch.bfloat16, device=device)
+    v = torch.randn_like(k)
+    bf16_out, bf16_lse = flash_attn_varlen_func(
+        q,
+        k,
+        v,
+        cu_seqlens_q=cu_q,
+        cu_seqlens_k=cu_k,
+        max_seqlen_q=65,
+        max_seqlen_k=65,
+        seqused_q=seqused_q,
+        return_lse=True,
+    )
+    assert bf16_out.shape == mx_out.shape == (sum(case["q_lengths"]), 2, 128)
+    assert bf16_out.dtype == mx_out.dtype == torch.bfloat16
+    assert bf16_lse.shape == mx_lse.shape == (2, sum(case["q_lengths"]))
+    assert bf16_lse.dtype == mx_lse.dtype == torch.float32
+
+
+@pytest.mark.parametrize("return_lse", [True, False], ids=["lse", "no-lse"])
+def test_native_mx_empty_tnd_dense_matches_bf16(device, return_lse):
+    case = tnd_case(q_lengths=(0,), k_lengths=(0,), q_heads=4, kv_heads=2, seed=42)
+    result = run_tnd(case, device, return_lse=return_lse)
+    if return_lse:
+        out, lse = result
+        assert lse.shape == (4, 0) and lse.dtype == torch.float32
+    else:
+        out = result
+    assert out.shape == (0, 4, 128) and out.dtype == torch.bfloat16
+
+    q = torch.zeros((0, 4, 128), dtype=torch.bfloat16, device=device)
+    k = torch.zeros((0, 2, 128), dtype=torch.bfloat16, device=device)
+    cu = torch.tensor([0, 0], dtype=torch.int32, device=device)
+    bf_result = flash_attn_varlen_func(
+        q,
+        k,
+        k,
+        cu_seqlens_q=cu,
+        cu_seqlens_k=cu,
+        max_seqlen_q=0,
+        max_seqlen_k=0,
+        return_lse=return_lse,
+    )
+    if return_lse:
+        bf_out, bf_lse = bf_result
+        assert bf_lse.shape == lse.shape and bf_lse.dtype == lse.dtype
+    else:
+        bf_out = bf_result
+    assert bf_out.shape == out.shape and bf_out.dtype == out.dtype
+
+
+@pytest.mark.parametrize("return_lse", [True, False], ids=["lse", "no-lse"])
+def test_native_mx_empty_tnd_paged_matches_bf16(device, return_lse):
+    case = tnd_case(q_lengths=(0,), k_lengths=(0,), q_heads=4, kv_heads=2, seed=42)
+    result = run_tnd_paged(case, device, return_lse=return_lse)
+    if return_lse:
+        out, lse = result
+        assert lse.shape == (4, 0) and lse.dtype == torch.float32
+    else:
+        out = result
+    assert out.shape == (0, 4, 128) and out.dtype == torch.bfloat16
+
+    q = torch.zeros((0, 4, 128), dtype=torch.bfloat16, device=device)
+    k_cache = torch.zeros((1, 128, 2, 128), dtype=torch.bfloat16, device=device)
+    v_cache = torch.zeros_like(k_cache)
+    table = torch.zeros((1, 1), dtype=torch.int32, device=device)
+    cu_q = torch.tensor([0, 0], dtype=torch.int32, device=device)
+    seqused_k = torch.zeros((1,), dtype=torch.int32, device=device)
+    bf_result = flash_attn_varlen_func(
+        q,
+        k_cache,
+        v_cache,
+        cu_seqlens_q=cu_q,
+        max_seqlen_q=0,
+        max_seqlen_k=0,
+        seqused_k=seqused_k,
+        page_table=table,
+        return_lse=return_lse,
+    )
+    if return_lse:
+        bf_out, bf_lse = bf_result
+        assert bf_lse.shape == lse.shape and bf_lse.dtype == lse.dtype
+    else:
+        bf_out = bf_result
+    assert bf_out.shape == out.shape and bf_out.dtype == out.dtype
+
+
+TND_PAGED_CASES = [
+    ("BBND", 128, 1),
+    ("BNBD", 256, 2),
+    ("BBND", 512, 1),
+    ("BNBD", 1024, 1),
+]
+
+
+@pytest.mark.parametrize("inner_layout,page_size,page_stride", TND_PAGED_CASES)
+def test_native_mx_tnd_paged_noncontiguous_views(device, inner_layout, page_size, page_stride):
+    """Packed TND queries against a paged KV cache (BBND/BNBD, strided pages)."""
+    case = tnd_case(
+        q_lengths=(17, 0, 33),
+        k_lengths=(130, 0, 260),
+        q_heads=4,
+        kv_heads=2,
+        seed=42,
+    )
+    out, lse = run_tnd_paged(
+        case,
+        device,
+        page_size=page_size,
+        inner_layout=inner_layout,
+        page_stride=page_stride,
+    )
+    assert out.shape == (50, 4, 128) and out.dtype == torch.bfloat16
+    assert lse.shape == (4, 50) and lse.dtype == torch.float32
+    assert_matches_golden(case, out, lse)
+
+
+@pytest.mark.parametrize(
+    "options,reference_options",
+    [
+        ({"causal": True}, {"causal": True}),
+        ({"window_size": (64, 0)}, {"window_size": (64, 0)}),
+    ],
+    ids=["causal", "window"],
+)
+def test_native_mx_tnd_paged_masks(device, options, reference_options):
+    case = tnd_case(
+        q_lengths=(17, 0, 33),
+        k_lengths=(130, 0, 260),
+        q_heads=4,
+        kv_heads=2,
+        seed=42,
+    )
+    out, lse = run_tnd_paged(case, device, **options)
+    assert_matches_golden(case, out, lse, **reference_options)
+
+
+def _tnd_public_call(case, device, *, qs=None, ks=None, vs=None, **options):
+    q, k, v = (t.to(device) for t in case["qkv"])
+    s_q, s_k, s_v = public_scales(case, device)
+    return flash_attn_varlen_func(
+        q,
+        k,
+        v,
+        cu_seqlens_q=case["kwargs"]["cu_seqlens_q"].to(device),
+        cu_seqlens_k=case["kwargs"]["cu_seqlens_k"].to(device),
+        max_seqlen_q=case["kwargs"]["max_seqlen_q"],
+        max_seqlen_k=case["kwargs"]["max_seqlen_k"],
+        mx_scale_q=s_q if qs is None else qs.to(device),
+        mx_scale_k=s_k if ks is None else ks.to(device),
+        mx_scale_v=s_v if vs is None else vs.to(device),
+        return_lse=True,
+        **options,
+    )
+
+
+def test_native_mx_tnd_rejects_scale_shape_and_route_mismatches(device):
+    case = tnd_case(q_lengths=(17, 33), k_lengths=(65, 129), q_heads=4, kv_heads=2, seed=42)
+    qs, ks, vs = public_scales(case, device)
+    with pytest.raises(ValueError, match="q scale shape"):
+        _tnd_public_call(case, device, qs=qs[:-1])
+    with pytest.raises(ValueError, match="k scale shape"):
+        _tnd_public_call(case, device, ks=ks[:-1])
+    below_min = tnd_case(q_lengths=(65, 65), k_lengths=(65, 65), q_heads=4, kv_heads=2, seed=42)
+    _, _, v_below = public_scales(below_min, device)
+    with pytest.raises(ValueError, match="v scale shape"):
+        _tnd_public_call(below_min, device, vs=v_below[:2])
+
+
+def test_native_mx_tnd_rejects_v_capacity_below_per_sequence_group_sum(device):
+    """Capacity >= ceil(total_k/64) passes Python but misses 1 + 4 packed groups."""
+    case = tnd_case(q_lengths=(1, 193), k_lengths=(1, 193), q_heads=4, kv_heads=2, seed=42)
+    _, _, vs = public_scales(case, device)
+    assert vs.shape[0] == 5
+    with pytest.raises(RuntimeError, match="packed sequences need 5"):
+        _tnd_public_call(case, device, vs=vs[:4])
+
+
+def test_native_mx_tnd_ignores_poisoned_v_scale_capacity(device):
+    """Unused capacity bytes are 255 (invalid E8M0) and must never be read."""
+    case = tnd_case(
+        q_lengths=(17, 33),
+        k_lengths=(65, 129),
+        q_heads=4,
+        kv_heads=2,
+        seed=42,
+        v_scale_capacity=8,
+    )
+    _, _, vs = public_scales(case, device)
+    assert bool((vs[5:] == 255).all())
+    out, lse = run_tnd(case, device)
+    assert_matches_golden(case, out, lse)
+
+
+@pytest.mark.parametrize("native_scales", [False, True], ids=["uint8", "e8m0"])
+def test_native_mx_tnd_accepts_native_e8m0_scales(device, native_scales):
+    case = tnd_case(
+        q_lengths=(17, 33),
+        k_lengths=(65, 129),
+        q_heads=4,
+        kv_heads=2,
+        seed=42,
+        native_scales=native_scales,
+    )
+    out, lse = run_tnd(case, device)
+    assert_matches_golden(case, out, lse)
+
+
+def test_native_mx_dense_accepts_native_e8m0_scales(device):
+    case = native_case(
+        q_lengths=(17,),
+        k_lengths=(65,),
+        q_heads=4,
+        kv_heads=2,
+        seed=42,
+        native_scales=True,
+    )
+    out, lse = run_dense(case, device)
+    assert_matches_golden(case, out, lse)
+
+
+def test_native_mx_tnd_raw_host_rejects_native_scale_layout(device):
+    case = tnd_case(q_lengths=(17, 33), k_lengths=(65, 129), q_heads=4, kv_heads=2, seed=42)
+    q, k, _ = (t.to(device) for t in case["qkv"])
+    cu_q = case["kwargs"]["cu_seqlens_q"].to(device)
+    qs, ks, vs = public_scales(case, device)
+    native_q, native_k, native_v = fa._to_native_mx_scales(
+        q,
+        k,
+        case["qkv"][2].to(device),
+        layout=fa._LAYOUT_TND,
+        page_table=None,
+        mx_scale_q=qs,
+        mx_scale_k=ks,
+        mx_scale_v=vs,
+        cu_seqlens_q=cu_q,
+    )
+    total_q, hq, groups = q.shape[0], q.shape[1], native_q.shape[2]
+    bad_q = torch.zeros((total_q, hq, groups, 1), dtype=torch.uint8, device=device)
+    with pytest.raises(RuntimeError, match="mx_scale_q must be the native packed"):
+        _raw_tnd_mx_call(case, device, native=(bad_q, native_k, native_v))
+    bad_k = torch.zeros((k.shape[0] - 1, k.shape[1], groups, 2), dtype=torch.uint8, device=device)
+    with pytest.raises(RuntimeError, match="mx_scale_k must be the native packed"):
+        _raw_tnd_mx_call(case, device, native=(native_q, bad_k, native_v))
 
 
 # ── decision 1: output dtype / empty rows ───────────────────────────────────
@@ -670,26 +1219,6 @@ def test_native_mx_rejects_scheduler_metadata(device):
         )
 
 
-def test_native_mx_rejects_packed_tnd_query(device):
-    case = native_case(q_lengths=(65,), k_lengths=(129,), q_heads=4, kv_heads=2, seed=42)
-    query, key, value = (t.to(device) for t in case["qkv"])
-    qs, ks, vs = public_scales(case, device)
-    offsets = torch.tensor([0, 65], dtype=torch.int32, device=device)
-    with pytest.raises(ValueError, match="BSND"):
-        flash_attn_varlen_func(
-            query.reshape(-1, 4, 128),
-            key,
-            value,
-            cu_seqlens_q=offsets,
-            max_seqlen_q=65,
-            seqused_k=torch.full((1,), 129, dtype=torch.int32, device=device),
-            mx_scale_q=qs,
-            mx_scale_k=ks,
-            mx_scale_v=vs,
-            return_lse=True,
-        )
-
-
 def test_native_mx_rejects_unsupported_head_dim(device):
     case = native_case(q_lengths=(65,), k_lengths=(129,), q_heads=2, kv_heads=1, dim=300, seed=42)
     query, key, value = (t.to(device) for t in case["qkv"])
@@ -701,19 +1230,40 @@ def test_native_mx_rejects_unsupported_head_dim(device):
 
 
 def test_native_mx_rejects_paged_bnsd(device):
-    """Paged KV is BSND-only for MX; the BNSD view must be rejected, not reinterpreted."""
+    """Paged KV is BSND-only for MX, with the exact BF16 FA4 950 rejection.
+
+    BF16 v4 rejects BNSD + page_table in mha_fwd.cpp; MX keeps the same legal
+    combinations, so the Python adapter returns the same message before scale
+    conversion and the C++ host is not reached.
+    """
+    phrase = "BNSD layout requires rank-4, non-paged key/value tensors"
     case = native_case(q_lengths=(65,), k_lengths=(129,), q_heads=4, kv_heads=2, seed=42)
     query = case["qkv"][0].to(device).transpose(1, 2).contiguous()
     key = case["qkv"][1].to(device).transpose(1, 2).contiguous()
     value = case["qkv"][2].to(device).transpose(1, 2).contiguous()
     qs, ks, vs = (s.transpose(1, 2).contiguous() for s in public_scales(case, device))
     table = torch.arange(2, dtype=torch.int32, device=device).reshape(1, 2)
-    with pytest.raises((ValueError, RuntimeError), match="BNSD"):
+    seqused = torch.full((1,), 129, dtype=torch.int32, device=device)
+    bf16_q = torch.zeros_like(query, dtype=torch.bfloat16)
+    bf16_k = torch.zeros_like(key, dtype=torch.bfloat16)
+    bf16_v = torch.zeros_like(value, dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError, match=phrase):
+        fa._flash_attn_forward(
+            bf16_q,
+            bf16_k,
+            bf16_v,
+            seqused_k=seqused,
+            max_seqlen_k=129,
+            page_table=table,
+            return_lse=True,
+            layout=fa._LAYOUT_BNSD,
+        )
+    with pytest.raises(ValueError, match=phrase):
         fa._flash_attn_forward(
             query,
             key,
             value,
-            seqused_k=torch.full((1,), 129, dtype=torch.int32, device=device),
+            seqused_k=seqused,
             max_seqlen_k=129,
             page_table=table,
             return_lse=True,

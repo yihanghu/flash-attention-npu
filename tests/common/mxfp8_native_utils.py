@@ -208,6 +208,254 @@ def run_paged(case, device, *, page_size=128, inner_layout="BBND", page_stride=1
     return out, lse
 
 
+def tnd_case(**kwargs):
+    """A packed ``TND`` case with packed query, packed key/value and scales."""
+    kwargs.setdefault("q_packed", True)
+    kwargs.setdefault("k_packed", True)
+    kwargs.setdefault("layout", "TND")
+    case = make_case(**kwargs)
+    assert case["layout"] == "TND"
+    return case
+
+
+def run_tnd(
+    case,
+    device,
+    *,
+    cu_seqlens_k=True,
+    q=None,
+    q_scale=None,
+    cu_seqlens_q=None,
+    seqused_q=None,
+    seqused_k=None,
+    max_seqlen_q=None,
+    max_seqlen_k=None,
+    **options,
+):
+    """Run a packed ``TND`` case through the native MX varlen route."""
+    from flash_attn_npu_4 import flash_attn_varlen_func
+
+    q_t, k, v = (t.to(device) for t in case["qkv"])
+    qs, ks, vs = public_scales(case, device)
+    if q is not None:
+        q_t = q.to(device)
+    if q_scale is not None:
+        qs = q_scale.to(device)
+    cu_q = case["kwargs"]["cu_seqlens_q"].to(device) if cu_seqlens_q is None else cu_seqlens_q
+    kwargs = {}
+    if cu_seqlens_k:
+        kwargs["cu_seqlens_k"] = case["kwargs"]["cu_seqlens_k"].to(device)
+    if seqused_k is not None:
+        kwargs["seqused_k"] = seqused_k
+    elif not cu_seqlens_k:
+        kwargs["seqused_k"] = torch.tensor(
+            list(case["k_lengths"]), dtype=torch.int32, device=device
+        )
+    if seqused_q is not None:
+        kwargs["seqused_q"] = seqused_q
+    options.setdefault("return_lse", True)
+    options.setdefault("softmax_scale", default_scale(case))
+    out_or_tuple = flash_attn_varlen_func(
+        q_t,
+        k,
+        v,
+        cu_seqlens_q=cu_q,
+        max_seqlen_q=(case["kwargs"]["max_seqlen_q"] if max_seqlen_q is None else max_seqlen_q),
+        max_seqlen_k=(case["kwargs"]["max_seqlen_k"] if max_seqlen_k is None else max_seqlen_k),
+        mx_scale_q=qs,
+        mx_scale_k=ks,
+        mx_scale_v=vs,
+        **kwargs,
+        **options,
+    )
+    return out_or_tuple
+
+
+def compact_tnd_case(case, used_q, used_k):
+    """A packed ``TND`` case with each sequence truncated to its used prefix.
+
+    The public V-scale buffer of ``case`` is laid out from the full packed
+    sequence lengths (``case["k_lengths"]``), so the compact case takes the
+    first ``ceil(used_k[b] / 64)`` groups at the *full* sequence's group offset.
+    """
+    q, k, v = (t.detach().cpu() for t in case["qkv"])
+    qs, ks, vs = (case["kwargs"][name].detach().cpu() for name in SCALE_NAMES)
+    cu_q = case["kwargs"]["cu_seqlens_q"].tolist()
+    cu_k = case["kwargs"]["cu_seqlens_k"].tolist()
+    vs_off = [0]
+    for kn in case["k_lengths"]:
+        vs_off.append(vs_off[-1] + (kn + 63) // 64)
+
+    q_parts, qs_parts = [], []
+    k_parts, ks_parts, v_parts, vs_parts = [], [], [], []
+    for b, (uq, uk) in enumerate(zip(used_q, used_k)):
+        qo, ko = cu_q[b], cu_k[b]
+        if uq:
+            q_parts.append(q[qo : qo + uq])
+            qs_parts.append(qs[qo : qo + uq])
+        if uk:
+            k_parts.append(k[ko : ko + uk])
+            ks_parts.append(ks[ko : ko + uk])
+            v_parts.append(v[ko : ko + uk])
+        groups = (uk + 63) // 64
+        if groups:
+            vs_parts.append(vs[vs_off[b] : vs_off[b] + groups])
+
+    def cat(parts, trailing, dtype):
+        if not parts:
+            return torch.empty((0,) + trailing, dtype=dtype)
+        if dtype == torch.float8_e4m3fn:
+            raw = torch.cat([p.view(torch.uint8) for p in parts])
+            return raw.view(dtype)
+        return torch.cat(parts)
+
+    q_c = cat(q_parts, (q.shape[1], q.shape[2]), torch.float8_e4m3fn)
+    k_c = cat(k_parts, (k.shape[1], k.shape[2]), torch.float8_e4m3fn)
+    v_c = cat(v_parts, (v.shape[1], v.shape[2]), torch.float8_e4m3fn)
+    qs_c = cat(qs_parts, (qs.shape[1], qs.shape[2], qs.shape[3]), torch.uint8)
+    ks_c = cat(ks_parts, (ks.shape[1], ks.shape[2], ks.shape[3]), torch.uint8)
+    vs_c = cat(vs_parts, (vs.shape[1], vs.shape[2], vs.shape[3]), torch.uint8)
+    cum_q = [0, *torch.tensor(list(used_q)).cumsum(0).tolist()]
+    cum_k = [0, *torch.tensor(list(used_k)).cumsum(0).tolist()]
+    return dict(
+        qkv=(q_c, k_c, v_c),
+        kwargs={
+            SCALE_NAMES[0]: qs_c,
+            SCALE_NAMES[1]: ks_c,
+            SCALE_NAMES[2]: vs_c,
+            "cu_seqlens_q": torch.tensor(cum_q, dtype=torch.int32),
+            "cu_seqlens_k": torch.tensor(cum_k, dtype=torch.int32),
+            "max_seqlen_q": max(used_q, default=0),
+            "max_seqlen_k": max(used_k, default=0),
+        },
+        q_lengths=tuple(used_q),
+        k_lengths=tuple(used_k),
+        layout="TND",
+    )
+
+
+def tnd_used_row_index(case, used_q):
+    """Packed host row indices of the used query rows of ``case``."""
+    cu_q = case["kwargs"]["cu_seqlens_q"].tolist()
+    rows = []
+    for b, uq in enumerate(used_q):
+        rows.extend(range(cu_q[b], cu_q[b] + uq))
+    return torch.tensor(rows, dtype=torch.long)
+
+
+def tnd_paged_cache(case, device, *, page_size=128, inner_layout="BBND", page_stride=1):
+    """Scatter a packed ``TND`` case's K/V into a paged cache plus logical scales.
+
+    Returns ``(q, k_cache, v_cache, page_table, q_scale, k_scale, v_scale,
+    seqused_k)`` with the paged scale caches in logical BSND form.
+    """
+    q, k, v = case["qkv"]
+    qs, ks, vs = public_scales(case)
+    _, hkv, dqk = k.shape
+    dv = v.shape[-1]
+    batch = len(case["k_lengths"])
+    pages_per_batch = [(n + page_size - 1) // page_size for n in case["k_lengths"]]
+    max_pages = max(max(pages_per_batch), 1)
+    total_blocks = max(sum(pages_per_batch), 1)
+    capacity = max_pages * page_size
+    if inner_layout == "BBND":
+        shape = (total_blocks * page_stride, page_size, hkv, dqk)
+        vshape = (total_blocks * page_stride, page_size, hkv, dv)
+    elif inner_layout == "BNBD":
+        shape = (total_blocks * page_stride, hkv, page_size, dqk)
+        vshape = (total_blocks * page_stride, hkv, page_size, dv)
+    else:
+        raise ValueError(f"unknown paged inner layout {inner_layout!r}")
+    k_store = torch.zeros(shape, dtype=torch.uint8, device=device)
+    v_store = torch.zeros(vshape, dtype=torch.uint8, device=device)
+    k_store = k_store[::page_stride]
+    v_store = v_store[::page_stride]
+    k_bytes = _as_bytes(k).to(device)
+    v_bytes = _as_bytes(v).to(device)
+    seqused_k = torch.tensor(case["k_lengths"], dtype=torch.int32, device=device)
+    table = torch.zeros((batch, max_pages), dtype=torch.int32, device=device)
+    next_block = 0
+    koff = 0
+    voff = 0
+    k_scale_store = torch.full(
+        (batch, capacity, hkv, ks.shape[-2], ks.shape[-1]),
+        E8M0_ONE,
+        dtype=torch.uint8,
+        device=device,
+    )
+    kv_heads = hkv
+    v_scale_rows = (capacity + 63) // 64
+    v_scale_store = torch.full(
+        (batch, v_scale_rows, kv_heads, dv, 2),
+        E8M0_ONE,
+        dtype=torch.uint8,
+        device=device,
+    )
+    for b, length in enumerate(case["k_lengths"]):
+        pages = pages_per_batch[b]
+        # Unused trailing columns point at a valid block of this batch.
+        table[b, :] = next_block
+        for token in range(length):
+            page = next_block + token // page_size
+            slot = token % page_size
+            table[b, token // page_size] = page
+            if inner_layout == "BBND":
+                k_store[page, slot] = k_bytes[koff + token]
+                v_store[page, slot] = v_bytes[koff + token]
+            else:
+                k_store[page, :, slot] = k_bytes[koff + token]
+                v_store[page, :, slot] = v_bytes[koff + token]
+        groups = (length + 63) // 64
+        if length:
+            k_scale_store[b, :length] = ks[koff : koff + length]
+            v_scale_store[b, :groups] = vs[voff : voff + groups]
+        next_block += pages
+        koff += length
+        voff += groups
+    if inner_layout == "BBND":
+        k_cache = k_store.view(torch.float8_e4m3fn)
+        v_cache = v_store.view(torch.float8_e4m3fn)
+    else:
+        k_cache = k_store.transpose(1, 2).view(torch.float8_e4m3fn)
+        v_cache = v_store.transpose(1, 2).view(torch.float8_e4m3fn)
+    q = q.contiguous()
+    return (
+        q.to(device),
+        k_cache,
+        v_cache,
+        table,
+        qs.to(device),
+        k_scale_store,
+        v_scale_store,
+        seqused_k,
+    )
+
+
+def run_tnd_paged(case, device, *, page_size=128, inner_layout="BBND", page_stride=1, **options):
+    """Run a packed ``TND`` case through the native MX paged route."""
+    from flash_attn_npu_4 import flash_attn_varlen_func
+
+    q, k_cache, v_cache, table, qs, ks, vs, seqused_k = tnd_paged_cache(
+        case, device, page_size=page_size, inner_layout=inner_layout, page_stride=page_stride
+    )
+    options.setdefault("return_lse", True)
+    options.setdefault("softmax_scale", default_scale(case))
+    return flash_attn_varlen_func(
+        q,
+        k_cache,
+        v_cache,
+        cu_seqlens_q=case["kwargs"]["cu_seqlens_q"].to(device),
+        max_seqlen_q=case["kwargs"]["max_seqlen_q"],
+        max_seqlen_k=case["kwargs"]["max_seqlen_k"],
+        page_table=table,
+        seqused_k=seqused_k,
+        mx_scale_q=qs,
+        mx_scale_k=ks,
+        mx_scale_v=vs,
+        **options,
+    )
+
+
 def run_dsl(case, device, **options):
     """Run the same logical case through the CATLASS DSL Flex MX kernel."""
     from flash_attn_npu_4.catlass_dsl import BlockScales
