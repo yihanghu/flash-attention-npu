@@ -10,6 +10,9 @@ launch and comparison helpers live in ``tests/common/mxfp8_native_utils.py``.
 """
 
 import os
+import shutil
+import subprocess
+from pathlib import Path
 
 import pytest
 import torch
@@ -71,11 +74,24 @@ def test_native_mx_multicore_schedule(device):
     assert_matches_golden(case, out, lse)
 
 
-@pytest.mark.parametrize("num_splits", [0, 1, 2, 3])
+@pytest.mark.parametrize("num_splits", [0, 1, 2, 3, 4])
 def test_native_mx_flashdecode_and_combine(device, num_splits):
     """Short Q over a long KV: split partials must combine to the same result."""
-    case = native_case(q_lengths=(16,), k_lengths=(1025,), q_heads=4, kv_heads=2, seed=2026)
+    # 1537 keys (13 KV tiles) leaves at least three tiles per split for
+    # num_splits=4, so the combine path really runs four partials.
+    kv_len = 1537 if num_splits == 4 else 1025
+    case = native_case(q_lengths=(16,), k_lengths=(kv_len,), q_heads=4, kv_heads=2, seed=2026)
     out, lse = run_dense(case, device, num_splits=num_splits)
+    assert_matches_golden(case, out, lse)
+
+
+@pytest.mark.parametrize("q_heads,kv_heads", [(4, 2), (4, 1), (2, 2)], ids=["gqa", "mqa", "mha"])
+def test_native_mx_head_layouts_run_the_kernel(device, q_heads, kv_heads):
+    """GQA, MQA and MHA must all take the non-empty dense forward kernel."""
+    case = native_case(
+        q_lengths=(65,), k_lengths=(129,), q_heads=q_heads, kv_heads=kv_heads, seed=42
+    )
+    out, lse = run_dense(case, device)
     assert_matches_golden(case, out, lse)
 
 
@@ -102,7 +118,12 @@ def test_native_mx_masks_softcap_and_scale(device, options, reference_options):
 # ── head dims (design doc 10.5 decision 2: D=256 and Dv>128 are not deferred) ─
 
 HEAD_DIM_CASES = [
+    (1, 1),
     (31, 31),
+    (59, 59),
+    (80, 80),
+    (128, 1),
+    (128, 59),
     (32, 32),
     (33, 33),
     (63, 63),
@@ -187,11 +208,15 @@ def test_native_mx_bnsd_storage(device):
     assert_matches_golden(case, out, lse)
 
 
+# The frozen P0 matrix only grows. ("BNBD", 64, 1) was replaced per the review
+# ruling (design doc 10.8 D1): page_size 64 is outside the contract and is
+# rejected below; 512 and 1024 cover the rest of the legal page sizes.
 PAGED_CASES = [
     ("BBND", 128, 1),
     ("BNBD", 128, 1),
     ("BBND", 256, 1),
-    ("BNBD", 64, 1),
+    ("BBND", 512, 1),
+    ("BBND", 1024, 1),
     ("BBND", 128, 2),
 ]
 
@@ -394,6 +419,17 @@ METADATA_SHAPES = [
         real_tw_diffs=True,
     ),
     dict(max_seqlen_q=1, max_seqlen_k=1024, nheads=8, nheads_kv=1, headdim=128, num_splits=0),
+    dict(max_seqlen_q=16, max_seqlen_k=4096, nheads=8, nheads_kv=2, headdim=128, num_splits=1),
+    dict(max_seqlen_q=16, max_seqlen_k=4096, nheads=8, nheads_kv=2, headdim=128, num_splits=4),
+    dict(
+        max_seqlen_q=8,
+        max_seqlen_k=2048,
+        nheads=16,
+        nheads_kv=4,
+        headdim=128,
+        num_splits=0,
+        auto_fd_core_gated=True,
+    ),
 ]
 
 
@@ -401,7 +437,12 @@ METADATA_SHAPES = [
 def test_native_mx_metadata_keeps_the_unquantized_schedule(device, shape):
     """quantMode is recorded in the tiling, so MX differs from mode 0 only there."""
     real_tw_diffs = shape.get("real_tw_diffs", False)
-    args = {name: value for name, value in shape.items() if name != "real_tw_diffs"}
+    auto_fd_core_gated = shape.get("auto_fd_core_gated", False)
+    args = {
+        name: value
+        for name, value in shape.items()
+        if name not in ("real_tw_diffs", "auto_fd_core_gated")
+    }
     lengths = torch.full((2,), args["max_seqlen_k"], dtype=torch.int32, device=device)
     args["seqused_k"] = lengths
     base = get_scheduler_metadata(**args)
@@ -422,8 +463,92 @@ def test_native_mx_metadata_keeps_the_unquantized_schedule(device, shape):
         assert len(tw_diffs) > 1, f"tensorwise schedule must differ, diffs at {tw_diffs}"
     assert torch.equal(tensorwise, get_scheduler_metadata(**args, qkv_dtype=torch.float8_e4m3fn))
 
+    if auto_fd_core_gated:
+        # Heavy-row gate (fwd_tiling_policy.h::FdMultiRowSplitCount):
+        # baseNum = batch * nheads_kv = 2 * 4 = 8, so FD is enabled only when
+        # baseNum * 4 <= cube_core_num (32 on this board, off on 24-core parts).
+        core_num = torch_npu.npu.get_device_properties(torch_npu.npu.current_device()).cube_core_num
+        expected_fd = int((2 * args["nheads_kv"]) * 4 <= core_num)
+        assert int(base.cpu().view(torch.int32)[24]) == expected_fd
+        assert int(mx.cpu().view(torch.int32)[24]) == expected_fd
+
     with pytest.raises(RuntimeError):
         get_scheduler_metadata(**args, quant_mode=3)
+
+
+def test_mx_metadata_heavy_row_low_core_policy(tmp_path):
+    """The metadata heavy-row auto-FD branch on 32 vs 24 AIC cores.
+
+    The board always runs with its full AIC count, so the low-core side is
+    pinned by compiling the shared pure policy header directly.
+    """
+    compiler = shutil.which("c++")
+    if compiler is None:
+        pytest.skip("a C++ compiler is required for the shared scheduler test")
+    root = Path(__file__).resolve().parents[1]
+    source = tmp_path / "fwd_tiling_policy.cpp"
+    source.write_text(
+        r"""
+#include "fwd_tiling_policy.h"
+#include <cassert>
+
+int main() {
+    // (max_seqlen_q=8, max_seqlen_k=2048, nheads=16, nheads_kv=4) with batch 2:
+    // 8 base tasks, 16 KV tiles, 32 rows per base task.
+    assert(fa950_plan::FdMultiRowSplitCount(8, 32, 16, 32) == 2);
+    assert(fa950_plan::FdMultiRowSplitCount(8, 24, 16, 32) == 1);
+    return 0;
+}
+""",
+        encoding="utf-8",
+    )
+    binary = tmp_path / "fwd_tiling_policy"
+    subprocess.run(
+        [
+            compiler,
+            "-std=c++17",
+            str(source),
+            "-I",
+            str(root / "csrc/ascend950/flash_attn_npu_4"),
+            "-o",
+            str(binary),
+        ],
+        check=True,
+    )
+    subprocess.run([str(binary)], check=True)
+
+
+def test_native_mx_metadata_rejects_bf16_950_unsupported_options(device):
+    """The metadata compatibility placeholders stay rejected on the MX route."""
+    seqused = torch.full((2,), 129, dtype=torch.int32, device=device)
+    args = dict(
+        max_seqlen_q=65,
+        max_seqlen_k=129,
+        nheads=4,
+        nheads_kv=2,
+        headdim=128,
+        num_splits=0,
+        seqused_k=seqused,
+        quant_mode=2,
+    )
+    unsupported = [
+        ("seqlen_k_new", 1, "does not support seqlen_k_new"),
+        (
+            "cu_seqlens_k_new",
+            torch.tensor([0, 1], dtype=torch.int32, device=device),
+            "does not support cu_seqlens_k_new",
+        ),
+        (
+            "leftpad_k",
+            torch.tensor([1], dtype=torch.int32, device=device),
+            "does not support leftpad_k",
+        ),
+        ("seqlen_k_per_split", 128, "does not support seqlen_k_per_split"),
+        ("pack_gqa", True, "does not support pack_gqa=True"),
+    ]
+    for option, value, match in unsupported:
+        with pytest.raises(ValueError, match=match):
+            get_scheduler_metadata(**args, **{option: value})
 
 
 def test_native_mx_metadata_d512_keeps_the_unquantized_schedule(device):
@@ -626,6 +751,360 @@ def test_native_mx_rejects_ambiguous_scale_routes(device):
             mx_scale_v=vs,
             return_lse=True,
         )
+
+
+# ── validation coverage: scales, autograd, rejected BF16-950 options, paged ──
+
+
+def _mx_forward_case(device):
+    case = native_case(q_lengths=(65,), k_lengths=(129,), q_heads=4, kv_heads=2, seed=42)
+    q, k, v = (t.to(device) for t in case["qkv"])
+    qs, ks, vs = public_scales(case, device)
+    return q, k, v, qs, ks, vs
+
+
+def _mx_paged_inputs(device, *, batch=1, q_len=65, kv_len=129, page_size=128):
+    """Paged MX operands including the logical scales padded to page capacity."""
+    case = native_case(
+        q_lengths=(q_len,) * batch,
+        k_lengths=(kv_len,) * batch,
+        q_heads=4,
+        kv_heads=2,
+        dim=128,
+        dim_v=128,
+        seed=42,
+    )
+    q = case["qkv"][0].to(device)
+    k_cache, v_cache, table, capacity = paged_cache(case, device, page_size=page_size)
+    qs, ks, vs = padded_scales(case, device, capacity)
+    return q, k_cache, v_cache, table, qs, ks, vs
+
+
+def _mx_paged_call(device, q, k_cache, v_cache, table, qs, ks, vs, *, batch, kv_len):
+    return flash_attn_varlen_func(
+        q,
+        k_cache,
+        v_cache,
+        page_table=table,
+        seqused_k=torch.full((batch,), kv_len, dtype=torch.int32, device=device),
+        max_seqlen_k=kv_len,
+        mx_scale_q=qs,
+        mx_scale_k=ks,
+        mx_scale_v=vs,
+        return_lse=True,
+    )
+
+
+@pytest.mark.parametrize("page_size", [1, 2, 3, 64])
+def test_native_mx_rejects_invalid_page_size(device, page_size):
+    """Only page sizes 128/256/512/1024 are legal for MX, matching BF16."""
+    q, k_cache, v_cache, table, qs, ks, vs = _mx_paged_inputs(device, page_size=page_size)
+    with pytest.raises(
+        RuntimeError,
+        match="FlashAttention only supports page_block_size dimension 128 or 256 or 512 or 1024",
+    ):
+        _mx_paged_call(device, q, k_cache, v_cache, table, qs, ks, vs, batch=1, kv_len=129)
+
+
+def test_native_mx_rejects_invalid_page_table_dtype(device):
+    q, k_cache, v_cache, table, qs, ks, vs = _mx_paged_inputs(device)
+    with pytest.raises(RuntimeError, match="page_table must have dtype int32"):
+        _mx_paged_call(
+            device,
+            q,
+            k_cache,
+            v_cache,
+            table.to(torch.int64),
+            qs,
+            ks,
+            vs,
+            batch=1,
+            kv_len=129,
+        )
+
+
+def test_native_mx_rejects_cpu_page_table(device):
+    q, k_cache, v_cache, table, qs, ks, vs = _mx_paged_inputs(device)
+    with pytest.raises(RuntimeError, match="page_table must be on the same NPU device as query"):
+        _mx_paged_call(device, q, k_cache, v_cache, table.cpu(), qs, ks, vs, batch=1, kv_len=129)
+
+
+def test_native_mx_rejects_rank3_page_table(device):
+    q, k_cache, v_cache, table, qs, ks, vs = _mx_paged_inputs(device)
+    with pytest.raises(RuntimeError, match="page_table must be rank 2"):
+        _mx_paged_call(
+            device,
+            q,
+            k_cache,
+            v_cache,
+            table.unsqueeze(0),
+            qs,
+            ks,
+            vs,
+            batch=1,
+            kv_len=129,
+        )
+
+
+def test_native_mx_rejects_page_table_batch_mismatch(device):
+    q, k_cache, v_cache, table, qs, ks, vs = _mx_paged_inputs(device, batch=2)
+    with pytest.raises(
+        RuntimeError, match="page_table batch dimension must match query batch size"
+    ):
+        _mx_paged_call(
+            device,
+            q,
+            k_cache,
+            v_cache,
+            table[:1],
+            qs,
+            ks,
+            vs,
+            batch=2,
+            kv_len=129,
+        )
+
+
+def test_native_mx_rejects_dim0_strided_page_table(device):
+    """A stride(-1)==1 table with a strided batch axis must reach C++ and fail."""
+    q, k_cache, v_cache, table, qs, ks, vs = _mx_paged_inputs(device, batch=2)
+    base = torch.zeros((4, table.shape[1]), dtype=torch.int32, device=device)
+    base[::2].copy_(table)
+    strided = base[::2]
+    assert strided.stride(-1) == 1 and not strided.is_contiguous()
+    with pytest.raises(RuntimeError, match="page_table must be contiguous"):
+        _mx_paged_call(
+            device,
+            q,
+            k_cache,
+            v_cache,
+            strided,
+            qs,
+            ks,
+            vs,
+            batch=2,
+            kv_len=129,
+        )
+
+
+def test_native_mx_does_not_canonicalize_noncontiguous_page_table(device):
+    """The MX adapter must not silently copy a stride(-1)!=1 page_table."""
+    q, k_cache, v_cache, table, qs, ks, vs = _mx_paged_inputs(device, batch=2)
+    strided = table.t().contiguous().t()
+    assert strided.stride(-1) != 1 and not strided.is_contiguous()
+    with pytest.raises(RuntimeError, match="page_table must be contiguous"):
+        _mx_paged_call(
+            device,
+            q,
+            k_cache,
+            v_cache,
+            strided,
+            qs,
+            ks,
+            vs,
+            batch=2,
+            kv_len=129,
+        )
+
+
+def test_native_mx_rejects_empty_paged_blocks(device):
+    q, k_cache, v_cache, table, qs, ks, vs = _mx_paged_inputs(device)
+    with pytest.raises(
+        RuntimeError, match="paged KV cache and page_table must contain at least one block"
+    ):
+        _mx_paged_call(
+            device,
+            q,
+            k_cache[:0],
+            v_cache[:0],
+            table[:, :0],
+            qs,
+            ks,
+            vs,
+            batch=1,
+            kv_len=129,
+        )
+
+
+@pytest.mark.parametrize(
+    "variant, match",
+    [
+        (
+            "page-size-64",
+            "FlashAttention only supports page_block_size dimension 128 or 256 or 512 or 1024",
+        ),
+        ("rank-3", "page_table must be rank 2"),
+        ("dtype-int64", "page_table must have dtype int32"),
+        ("non-contiguous", "page_table must be contiguous"),
+    ],
+)
+def test_native_mx_empty_query_still_validates_paged_inputs(device, variant, match):
+    """D1/D2 checks run before the seqlen_q == 0 early return."""
+    batch = 2 if variant == "non-contiguous" else 1
+    page_size = 64 if variant == "page-size-64" else 128
+    q, k_cache, v_cache, table, qs, ks, vs = _mx_paged_inputs(
+        device, batch=batch, page_size=page_size
+    )
+    if variant == "rank-3":
+        table = table.unsqueeze(0)
+    elif variant == "dtype-int64":
+        table = table.to(torch.int64)
+    elif variant == "non-contiguous":
+        table = table.t().contiguous().t()
+    with pytest.raises(RuntimeError, match=match):
+        _mx_paged_call(
+            device,
+            q[:, :0],
+            k_cache,
+            v_cache,
+            table,
+            qs[:, :0],
+            ks,
+            vs,
+            batch=batch,
+            kv_len=129,
+        )
+
+
+@pytest.mark.parametrize("grad_tensor", ["q", "k", "v"])
+def test_native_mx_rejects_requires_grad_inputs(device, grad_tensor):
+    q, k, v, qs, ks, vs = _mx_forward_case(device)
+    tensors = {"q": q, "k": k, "v": v}
+    tensors[grad_tensor].requires_grad_(True)
+    with pytest.raises(NotImplementedError, match="inference forward only"):
+        flash_attn_func(q, k, v, mx_scale_q=qs, mx_scale_k=ks, mx_scale_v=vs, return_lse=True)
+    seqused = torch.full((1,), 129, dtype=torch.int32, device=device)
+    with pytest.raises(NotImplementedError, match="inference forward only"):
+        flash_attn_varlen_func(
+            q,
+            k,
+            v,
+            seqused_k=seqused,
+            max_seqlen_k=129,
+            mx_scale_q=qs,
+            mx_scale_k=ks,
+            mx_scale_v=vs,
+            return_lse=True,
+        )
+    with pytest.raises(NotImplementedError, match="MXFP8 supports inference forward only"):
+        fa._flash_attn_forward(
+            q,
+            k,
+            v,
+            seqused_k=seqused,
+            max_seqlen_k=129,
+            return_lse=True,
+            layout=fa._LAYOUT_BSND,
+            mx_scale_q=qs,
+            mx_scale_k=ks,
+            mx_scale_v=vs,
+        )
+
+
+@pytest.mark.parametrize("missing", ["q", "k", "v"])
+def test_native_mx_rejects_missing_scale(device, missing):
+    q, k, v, qs, ks, vs = _mx_forward_case(device)
+    scales = {"mx_scale_q": qs, "mx_scale_k": ks, "mx_scale_v": vs}
+    scales[f"mx_scale_{missing}"] = None
+    with pytest.raises(ValueError, match="all three tensors"):
+        flash_attn_func(q, k, v, return_lse=True, **scales)
+
+
+def test_native_mx_rejects_wrong_scale_dtype(device):
+    q, k, v, qs, ks, vs = _mx_forward_case(device)
+    with pytest.raises(ValueError, match="uint8 or float8_e8m0fnu"):
+        flash_attn_func(
+            q,
+            k,
+            v,
+            mx_scale_q=qs.float(),
+            mx_scale_k=ks,
+            mx_scale_v=vs,
+            return_lse=True,
+        )
+
+
+@pytest.mark.parametrize("role", ["q", "k", "v"])
+def test_native_mx_rejects_wrong_scale_shape(device, role):
+    q, k, v, qs, ks, vs = _mx_forward_case(device)
+    scales = {"mx_scale_q": qs, "mx_scale_k": ks, "mx_scale_v": vs}
+    scales[f"mx_scale_{role}"] = scales[f"mx_scale_{role}"][:, :-1]
+    with pytest.raises(ValueError, match=f"native MXFP8 {role} scale shape must be"):
+        flash_attn_func(q, k, v, return_lse=True, **scales)
+
+
+def test_native_mx_rejects_cpu_scale(device):
+    q, k, v, qs, ks, vs = _mx_forward_case(device)
+    with pytest.raises(ValueError, match="must be on the query device"):
+        flash_attn_func(
+            q,
+            k,
+            v,
+            mx_scale_q=qs.cpu(),
+            mx_scale_k=ks,
+            mx_scale_v=vs,
+            return_lse=True,
+        )
+
+
+def test_native_mx_rejects_tensorwise_descale_with_block_scales(device):
+    q, k, v, qs, ks, vs = _mx_forward_case(device)
+    seqused = torch.full((1,), 129, dtype=torch.int32, device=device)
+    with pytest.raises(RuntimeError, match="mutually exclusive"):
+        fa._flash_attn_forward(
+            q,
+            k,
+            v,
+            seqused_k=seqused,
+            max_seqlen_k=129,
+            return_lse=True,
+            layout=fa._LAYOUT_BSND,
+            q_descale=torch.ones((1, 2), dtype=torch.float32, device=device),
+            mx_scale_q=qs,
+            mx_scale_k=ks,
+            mx_scale_v=vs,
+        )
+
+
+def test_native_mx_keeps_bf16_v4_rejections(device):
+    """Rejections BF16 FA4 950 applies must stay rejected on the MX route."""
+    q, k, v, qs, ks, vs = _mx_forward_case(device)
+    bf16_q = torch.zeros((1, 65, 4, 128), dtype=torch.bfloat16, device=device)
+    bf16_k = torch.zeros((1, 129, 2, 128), dtype=torch.bfloat16, device=device)
+    bf16_v = torch.zeros_like(bf16_k)
+    seqused = torch.full((1,), 129, dtype=torch.int32, device=device)
+    mx_common = dict(
+        seqused_k=seqused,
+        max_seqlen_k=129,
+        return_lse=True,
+        layout=fa._LAYOUT_BSND,
+        mx_scale_q=qs,
+        mx_scale_k=ks,
+        mx_scale_v=vs,
+    )
+    bf16_common = dict(
+        seqused_k=seqused,
+        max_seqlen_k=129,
+        return_lse=True,
+        layout=fa._LAYOUT_BSND,
+    )
+    options = [
+        ("min_seqlen_k", 1),
+        ("gather_kv_indices", torch.zeros(1, dtype=torch.int32, device=device)),
+        ("learnable_sink", torch.zeros(4, dtype=torch.float32, device=device)),
+        ("pack_gqa", True),
+        ("softcap", -1.0),
+        ("num_splits", -1),
+    ]
+    for option, value in options:
+        with pytest.raises(RuntimeError, match=option):
+            fa._flash_attn_forward(q, k, v, **mx_common, **{option: value})
+        with pytest.raises(RuntimeError, match=option):
+            fa._flash_attn_forward(bf16_q, bf16_k, bf16_v, **bf16_common, **{option: value})
+    with pytest.raises(NotImplementedError, match="does not support qv"):
+        fa._flash_attn_forward(q, k, v, qv=v, **mx_common)
+    with pytest.raises(NotImplementedError, match="does not support qv"):
+        fa._flash_attn_forward(bf16_q, bf16_k, bf16_v, qv=bf16_v, **bf16_common)
 
 
 # ── design doc 10.7: the empty-row contract, reconciled against BF16 ─────────

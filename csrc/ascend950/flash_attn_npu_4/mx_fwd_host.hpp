@@ -203,6 +203,12 @@ mx_fwd_host_impl(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, 
     int64_t numBlocks = 0;
     int64_t pageBlock = 0;
     if (paged) {
+        const auto& pageTable = page_table_.value();
+        TORCH_CHECK(pageTable.dim() == 2, "page_table must be rank 2");
+        TORCH_CHECK(pageTable.device() == q.device(), "page_table must be on the same NPU device as query");
+        TORCH_CHECK(pageTable.dtype() == torch::kInt32, "page_table must have dtype int32");
+        TORCH_CHECK(pageTable.is_contiguous(), "page_table must be contiguous");
+        TORCH_CHECK(pageTable.size(0) == batch, "page_table batch dimension must match query batch size");
         // Paged caches are always read logically as [numBlocks, pageBlock, Hkv, D];
         // the strides may be a BBND or BNBD view and dim0 may be strided.
         numBlocks = k.size(0);
@@ -210,6 +216,10 @@ mx_fwd_host_impl(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, 
         numHeadsKv = k.size(2);
         TORCH_CHECK(v.size(0) == numBlocks && v.size(1) == pageBlock && v.size(2) == numHeadsKv,
                     "paged key and value must share the page and head dimensions");
+        TORCH_CHECK(!(pageBlock != 128 && pageBlock != 256 && pageBlock != 512 && pageBlock != 1024),
+                    "FlashAttention only supports page_block_size dimension 128 or 256 or 512 or 1024");
+        TORCH_CHECK(numBlocks > 0 && pageTable.size(1) > 0,
+                    "paged KV cache and page_table must contain at least one block");
     } else {
         numHeadsKv = isBnsd ? k.size(1) : k.size(2);
         skvAllocated = isBnsd ? k.size(2) : k.size(1);
@@ -252,11 +262,6 @@ mx_fwd_host_impl(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, 
             TORCH_CHECK(cu.scalar_type() == at::kInt && cu.dim() == 1 && cu.numel() == batch + 1,
                         "cu_seqlens_k must contain batch_size + 1 cumulative offsets");
         }
-        if (paged) {
-            TORCH_CHECK(page_table_.value().dim() == 2 && page_table_.value().size(0) == batch,
-                        "page_table batch dimension must match query batch size");
-        }
-
         {
             const at::Tensor qScaleBytes = AsBytes(mx_scale_q);
             TORCH_CHECK(qScaleBytes.dim() == 5 && qScaleBytes.size(0) == batch && qScaleBytes.size(1) == numHeads &&
@@ -410,7 +415,10 @@ mx_fwd_host_impl(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, 
         const int64_t nPages = (maxKvLen + pageBlock - 1) / pageBlock;
         TORCH_CHECK(nPages <= maxBlocks, "page_table has ", maxBlocks, " page columns but the KV lengths need ",
                     nPages);
-        const at::Tensor pages = page_table_.value().narrow(1, 0, nPages).to(at::kLong).clamp(0, numBlocks - 1);
+        // Design doc 10.8: no host-side page-id range check. Valid entries must be
+        // in [0, numBlocks) like the shared BF16 path; out-of-range ids are
+        // undefined behaviour instead of being silently clamped to a wrong page.
+        const at::Tensor pages = page_table_.value().narrow(1, 0, nPages).to(at::kLong);
         const at::Tensor pageIdx = pages.reshape({batch * nPages});
         kGathered = AsBytes(k).index_select(0, pageIdx).reshape({batch, nPages * pageBlock, numHeadsKv, dqk});
         vGathered = AsBytes(v).index_select(0, pageIdx).reshape({batch, nPages * pageBlock, numHeadsKv, dv});

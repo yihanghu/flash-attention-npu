@@ -554,7 +554,9 @@ def _flash_attn_forward(
     q, k, v = _prepare_forward_qkv(q, k, v, page_table, append_kv=False, native_mx=native_mx)
     cu_seqlens_q, cu_seqlens_k = (_maybe_contiguous(x) for x in (cu_seqlens_q, cu_seqlens_k))
     seqused_q, seqused_k = (_maybe_contiguous(x) for x in (seqused_q, seqused_k))
-    page_table = _maybe_contiguous(page_table)
+    # Native MX validates page_table contiguity in C++ exactly like BF16; do not
+    # silently canonicalize a non-contiguous table on the MX route.
+    page_table = page_table if native_mx else _maybe_contiguous(page_table)
     q_descale, k_descale, v_descale = (
         _full_contiguous(x) for x in (q_descale, k_descale, v_descale)
     )
