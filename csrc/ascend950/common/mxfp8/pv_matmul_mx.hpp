@@ -153,6 +153,33 @@ class BlockPvMatmulMx {
         AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(static_cast<int32_t>(2U + vStage));
     }
 
+    // Direct-read V load with the production MTE1_MTE2 / MTE2_MTE1 event
+    // protocol preserved. vGm points at the first V token of this tile and
+    // vScaleGm at the first V scale group pair; vTokenStride is the token-row
+    // byte stride and vScalePairStride the byte stride between group-pair
+    // planes [dvPad][2] of the native V scale layout.
+    __aicore__ inline void LoadVPipeDirect(AscendC::GlobalTensor<ElementData> vGm,
+                                           AscendC::GlobalTensor<ElementScale> vScaleGm, uint32_t vTokenStride,
+                                           uint32_t vScalePairStride, uint32_t vDataOffset, uint32_t vScaleOffset,
+                                           uint32_t vStage)
+    {
+        AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(static_cast<int32_t>(2U + vStage));
+        CopyGmToL1RowZn{}(RtL1(resource_.l1Buf.template GetBufferByByte<ElementData>(vDataOffset),
+                               tla::MakeLayout<ElementData, TagZn>(kvTile_, dvPad_)),
+                          RtGm(vGm, tla::MakeLayout(tla::MakeShape(kvTile_, dvPad_),
+                                                    tla::MakeStride(static_cast<int64_t>(vTokenStride), tla::Int<1>{}),
+                                                    tla::MakeShape(kvTile_, dvPad_))));
+        CopyGmToL1ScaleBRow{}(
+            RtL1(resource_.l1Buf.template GetBufferByByte<ElementScale>(vScaleOffset),
+                 FaMx::MakeL1ScaleLayoutB(kvGroups_, dvPad_)),
+            RtGm(vScaleGm,
+                 tla::MakeLayout(tla::MakeShape(tla::MakeShape(tla::Int<2>{}, kvGroups_ / 2U), dvPad_),
+                                 tla::MakeStride(tla::MakeStride(tla::Int<1>{}, static_cast<int64_t>(vScalePairStride)),
+                                                 tla::Int<2>{}),
+                                 tla::MakeShape(kvGroups_, dvPad_))));
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(static_cast<int32_t>(2U + vStage));
+    }
+
     __aicore__ inline void ComputePVPipe(uint32_t vDataOffset, uint32_t vScaleOffset, uint32_t pStage,
                                          uint32_t oTmpUbOffset, Catlass::Arch::FlagID pFlag,
                                          Catlass::Arch::FlagID oFlag, uint32_t vStage)
@@ -181,8 +208,7 @@ class BlockPvMatmulMx {
         AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(EVENT_ID1);
         AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(EVENT_ID0);
-        auto l0C = RtL0C(resource_.l0CBuf.template GetBufferByByte<ElementAcc>(0U),
-                         tla::MakeLayoutL0C(qRows_, dvPad_));
+        auto l0C = RtL0C(resource_.l0CBuf.template GetBufferByByte<ElementAcc>(0U), tla::MakeLayoutL0C(qRows_, dvPad_));
         Mmad{}(l0C, l0A, l0B, qRows_, dvPad_, kvTile_);
         AscendC::SetFlag<AscendC::HardEvent::M_FIX>(EVENT_ID0);
         AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(EVENT_ID0);

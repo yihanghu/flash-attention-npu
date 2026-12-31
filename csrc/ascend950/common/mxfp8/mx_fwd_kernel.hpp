@@ -307,6 +307,16 @@ __aicore__ inline void MxFwdBody(const MxFwdArgs& a)
     GlobalTensor<ElementScale> gVScale;
     GlobalTensor<int32_t> gSeqlenMeta;
     gSeqlenMeta.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(a.seqlenMetaAddr));
+    GlobalTensor<int32_t> gPageTable;
+    GlobalTensor<int64_t> gDirectMeta;
+    const bool direct = a.directMode != 0U;
+    const bool directPaged = direct && a.directPaged != 0U;
+    if (directPaged) {
+        gPageTable.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(a.pageTableAddr));
+    }
+    if (direct && a.directMetaAddr != 0U) {
+        gDirectMeta.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(a.directMetaAddr));
+    }
 
     BlockQkMatmulMx qk(resource, l1Plan, ubPlan, qRows, kvTile, dqkPad);
     BlockPvMatmulMx pv(resource, l1Plan, ubPlan, qRows, kvTile, dvPad);
@@ -355,12 +365,114 @@ __aicore__ inline void MxFwdBody(const MxFwdArgs& a)
             continue;
         }
 
-        const uint64_t qRowBase = static_cast<uint64_t>(bh) * qSeqPad + static_cast<uint64_t>(qTileIdx) * qRows;
-        gQ.SetGlobalBuffer(reinterpret_cast<__gm__ ElementData*>(a.qAddr + qRowBase * dqkPad));
-        gQScale.SetGlobalBuffer(reinterpret_cast<__gm__ ElementScale*>(a.qScaleAddr + qRowBase * kScaleRowStride));
-        qk.LoadQ(gQ, gQScale);
+        uint64_t directQTokOff = 0U;
+        uint64_t directKTokOff = 0U;
+        uint64_t directVScaleGroupOff = 0U;
+        if (direct && a.directMetaAddr != 0U) {
+            const uint32_t metaRow = b * 3U;
+            directQTokOff = static_cast<uint64_t>(gDirectMeta.GetValue(metaRow));
+            directKTokOff = static_cast<uint64_t>(gDirectMeta.GetValue(metaRow + 1U));
+            directVScaleGroupOff = static_cast<uint64_t>(gDirectMeta.GetValue(metaRow + 2U));
+        }
+        const uint64_t b64 = static_cast<uint64_t>(b);
+        if (!direct) {
+            const uint64_t qRowBase = static_cast<uint64_t>(bh) * qSeqPad + static_cast<uint64_t>(qTileIdx) * qRows;
+            gQ.SetGlobalBuffer(reinterpret_cast<__gm__ ElementData*>(a.qAddr + qRowBase * dqkPad));
+            gQScale.SetGlobalBuffer(reinterpret_cast<__gm__ ElementScale*>(a.qScaleAddr + qRowBase * kScaleRowStride));
+            qk.LoadQ(gQ, gQScale);
+        } else if (a.directQKind == 2U) {
+            // Fused GQA heads: one task packs headFusion heads of qLen rows.
+            // Each head's Q data rows land at L1 row hl * qLen (32 B aligned).
+            // The A-scale L1 destination must start on a 32 B boundary, so a
+            // fused run of qLen == 1 rows (row offsets 0, 2, 4, ... bytes inside
+            // the first scale block) is copied as one Dn2Nz over all fused heads
+            // from row 0; the heads sit at the scale head stride because a
+            // single token cannot advance the token axis.
+            if (qLen == 1U) {
+                for (uint32_t hl = 0U; hl < headFusion; ++hl) {
+                    const uint32_t hq = h * headFusion + hl;
+                    const uint64_t qDataOff = directQTokOff * a.directQTokenStride +
+                                              static_cast<uint64_t>(hq) * a.directQHeadStride +
+                                              b64 * a.directQBatchStride;
+                    gQ.SetGlobalBuffer(reinterpret_cast<__gm__ ElementData*>(a.qAddr + qDataOff));
+                    qk.LoadQDirectDataRows(gQ, 1U, a.directQTokenStride, hl);
+                }
+                const uint64_t qScaleBaseOff = directQTokOff * a.directQScaleTokenStride +
+                                               static_cast<uint64_t>(h) * headFusion * a.directQScaleHeadStride +
+                                               b64 * a.directQScaleBatchStride;
+                gQScale.SetGlobalBuffer(reinterpret_cast<__gm__ ElementScale*>(a.qScaleAddr + qScaleBaseOff));
+                qk.LoadQDirectScaleRows(gQScale, headFusion, a.directQScaleHeadStride, 0U);
+            } else {
+                for (uint32_t hl = 0U; hl < headFusion; ++hl) {
+                    const uint32_t hq = h * headFusion + hl;
+                    const uint64_t qDataOff = directQTokOff * a.directQTokenStride +
+                                              static_cast<uint64_t>(hq) * a.directQHeadStride +
+                                              b64 * a.directQBatchStride;
+                    const uint64_t qScaleOff = directQTokOff * a.directQScaleTokenStride +
+                                               static_cast<uint64_t>(hq) * a.directQScaleHeadStride +
+                                               b64 * a.directQScaleBatchStride;
+                    gQ.SetGlobalBuffer(reinterpret_cast<__gm__ ElementData*>(a.qAddr + qDataOff));
+                    gQScale.SetGlobalBuffer(reinterpret_cast<__gm__ ElementScale*>(a.qScaleAddr + qScaleOff));
+                    qk.LoadQDirectRows(gQ, gQScale, qLen, a.directQTokenStride, a.directQScaleTokenStride, hl * qLen);
+                }
+            }
+            AscendC::PipeBarrier<PIPE_ALL>();
+        } else {
+            const uint32_t qRowStart = qTileIdx * qRows;
+            const uint32_t rows = (qLen > qRowStart) ? ((qLen - qRowStart < qRows) ? (qLen - qRowStart) : qRows) : 0U;
+            const uint64_t qTok = directQTokOff + qRowStart;
+            const uint64_t qDataOff = qTok * a.directQTokenStride + static_cast<uint64_t>(h) * a.directQHeadStride +
+                                      b64 * a.directQBatchStride;
+            const uint64_t qScaleOff = qTok * a.directQScaleTokenStride +
+                                       static_cast<uint64_t>(h) * a.directQScaleHeadStride +
+                                       b64 * a.directQScaleBatchStride;
+            gQ.SetGlobalBuffer(reinterpret_cast<__gm__ ElementData*>(a.qAddr + qDataOff));
+            gQScale.SetGlobalBuffer(reinterpret_cast<__gm__ ElementScale*>(a.qScaleAddr + qScaleOff));
+            qk.LoadQDirectRows(gQ, gQScale, rows, a.directQTokenStride, a.directQScaleTokenStride, 0U);
+            AscendC::PipeBarrier<PIPE_ALL>();
+        }
 
         const uint64_t kvPlaneBase = static_cast<uint64_t>(b) * numHeadsKv + hkv;
+        auto setKvTile = [&](uint32_t t) __aicore__ {
+            if (!direct) {
+                const uint64_t kvRowBase = kvPlaneBase * kvSeqPad + static_cast<uint64_t>(t) * kvTile;
+                gK.SetGlobalBuffer(reinterpret_cast<__gm__ ElementData*>(a.kAddr + kvRowBase * dqkPad));
+                gKScale.SetGlobalBuffer(
+                    reinterpret_cast<__gm__ ElementScale*>(a.kScaleAddr + kvRowBase * kScaleRowStride));
+                gV.SetGlobalBuffer(reinterpret_cast<__gm__ ElementData*>(a.vAddr + kvRowBase * dvPad));
+                gVScale.SetGlobalBuffer(reinterpret_cast<__gm__ ElementScale*>(
+                    a.vScaleAddr + kvPlaneBase * vScalePlaneBytes + static_cast<uint64_t>(t) * vScaleTileBytes));
+                return;
+            }
+            const uint64_t tileToken = static_cast<uint64_t>(t) * kvTile;
+            uint64_t kDataOff = 0U;
+            uint64_t vDataOff = 0U;
+            if (directPaged) {
+                const uint64_t pageSlot = b64 * a.directPageTableCols + tileToken / a.directPageBlock;
+                const uint64_t pageBase = static_cast<uint64_t>(gPageTable.GetValue(static_cast<uint32_t>(pageSlot)));
+                const uint64_t inPage = tileToken % a.directPageBlock;
+                kDataOff = pageBase * a.directKPageStride + static_cast<uint64_t>(hkv) * a.directKHeadStride +
+                           inPage * a.directKTokenStride;
+                vDataOff = pageBase * a.directVPageStride + static_cast<uint64_t>(hkv) * a.directVHeadStride +
+                           inPage * a.directVTokenStride;
+            } else {
+                const uint64_t tok = directKTokOff + tileToken;
+                kDataOff = b64 * a.directKBatchStride + static_cast<uint64_t>(hkv) * a.directKHeadStride +
+                           tok * a.directKTokenStride;
+                vDataOff = b64 * a.directVBatchStride + static_cast<uint64_t>(hkv) * a.directVHeadStride +
+                           tok * a.directVTokenStride;
+            }
+            const uint64_t kScaleOff = b64 * a.directKScaleBatchStride +
+                                       static_cast<uint64_t>(hkv) * a.directKScaleHeadStride +
+                                       (directKTokOff + tileToken) * a.directKScaleTokenStride;
+            const uint64_t vScaleOff = b64 * a.directVScaleBatchStride +
+                                       static_cast<uint64_t>(hkv) * a.directVScaleHeadStride +
+                                       (directVScaleGroupOff + tileToken / 64U) * a.directVScalePairStride;
+            gK.SetGlobalBuffer(reinterpret_cast<__gm__ ElementData*>(a.kAddr + kDataOff));
+            gKScale.SetGlobalBuffer(reinterpret_cast<__gm__ ElementScale*>(a.kScaleAddr + kScaleOff));
+            gV.SetGlobalBuffer(reinterpret_cast<__gm__ ElementData*>(a.vAddr + vDataOff));
+            gVScale.SetGlobalBuffer(reinterpret_cast<__gm__ ElementScale*>(a.vScaleAddr + vScaleOff));
+        };
         // Locate the first visible KV tile for this task. Causal / window
         // masking can leave a whole task empty; such a task does no flag or
         // L1 traffic at all, exactly like the old per-tile skip loop.
@@ -386,20 +498,21 @@ __aicore__ inline void MxFwdBody(const MxFwdArgs& a)
                 const uint32_t kvStage = exec % fa950_mx_plan::KV_L1_BUF_NUM;
                 const uint32_t sStage = exec % fa950_mx_plan::UB_S_BUF_STAGES;
                 const uint32_t pStage = exec % fa950_mx_plan::P_L1_BUF_NUM;
-                const uint64_t kvRowBase = kvPlaneBase * kvSeqPad + static_cast<uint64_t>(tCur) * kvTile;
-                gK.SetGlobalBuffer(reinterpret_cast<__gm__ ElementData*>(a.kAddr + kvRowBase * dqkPad));
-                gKScale.SetGlobalBuffer(
-                    reinterpret_cast<__gm__ ElementScale*>(a.kScaleAddr + kvRowBase * kScaleRowStride));
-                gV.SetGlobalBuffer(reinterpret_cast<__gm__ ElementData*>(a.vAddr + kvRowBase * dvPad));
-                gVScale.SetGlobalBuffer(reinterpret_cast<__gm__ ElementScale*>(
-                    a.vScaleAddr + kvPlaneBase * vScalePlaneBytes + static_cast<uint64_t>(tCur) * vScaleTileBytes));
+                setKvTile(tCur);
                 const uint32_t kDataOff = fa950_mx_plan::KDataOffset(l1Plan, kvStage);
                 const uint32_t kScaleOff = fa950_mx_plan::KScaleOffset(l1Plan, kvStage);
                 const uint32_t vDataOff = fa950_mx_plan::VDataOffset(l1Plan, kvStage);
                 const uint32_t vScaleOff = fa950_mx_plan::VScaleOffset(l1Plan, kvStage);
                 const auto sFlag = static_cast<Catlass::Arch::FlagID>(fa950_mx_plan::SFlagId(sStage));
-                qk.LoadKPipe(gK, gKScale, kDataOff, kScaleOff, kvStage);
-                pv.LoadVPipe(gV, gVScale, vDataOff, vScaleOff, kvStage);
+                if (direct) {
+                    qk.LoadKPipeDirect(gK, gKScale, a.directKTokenStride, a.directKScaleTokenStride, kDataOff,
+                                       kScaleOff, kvStage);
+                    pv.LoadVPipeDirect(gV, gVScale, a.directVTokenStride, a.directVScalePairStride, vDataOff, vScaleOff,
+                                       kvStage);
+                } else {
+                    qk.LoadKPipe(gK, gKScale, kDataOff, kScaleOff, kvStage);
+                    pv.LoadVPipe(gV, gVScale, vDataOff, vScaleOff, kvStage);
+                }
                 qk.ComputeQKPipe(kDataOff, kScaleOff, ubPlan.s + sStage * ubPlan.sBytes, sFlag, kvStage);
             }
 
@@ -427,21 +540,21 @@ __aicore__ inline void MxFwdBody(const MxFwdArgs& a)
                     const uint32_t nextExec = exec + 1U;
                     const uint32_t nextKvStage = nextExec % fa950_mx_plan::KV_L1_BUF_NUM;
                     const uint32_t nextSStage = nextExec % fa950_mx_plan::UB_S_BUF_STAGES;
-                    const uint64_t kvRowBase = kvPlaneBase * kvSeqPad + static_cast<uint64_t>(tNext) * kvTile;
-                    gK.SetGlobalBuffer(reinterpret_cast<__gm__ ElementData*>(a.kAddr + kvRowBase * dqkPad));
-                    gKScale.SetGlobalBuffer(
-                        reinterpret_cast<__gm__ ElementScale*>(a.kScaleAddr + kvRowBase * kScaleRowStride));
-                    gV.SetGlobalBuffer(reinterpret_cast<__gm__ ElementData*>(a.vAddr + kvRowBase * dvPad));
-                    gVScale.SetGlobalBuffer(
-                        reinterpret_cast<__gm__ ElementScale*>(a.vScaleAddr + kvPlaneBase * vScalePlaneBytes +
-                                                               static_cast<uint64_t>(tNext) * vScaleTileBytes));
+                    setKvTile(tNext);
                     const uint32_t kDataOff = fa950_mx_plan::KDataOffset(l1Plan, nextKvStage);
                     const uint32_t kScaleOff = fa950_mx_plan::KScaleOffset(l1Plan, nextKvStage);
                     const uint32_t vDataOff = fa950_mx_plan::VDataOffset(l1Plan, nextKvStage);
                     const uint32_t vScaleOff = fa950_mx_plan::VScaleOffset(l1Plan, nextKvStage);
                     const auto sFlag = static_cast<Catlass::Arch::FlagID>(fa950_mx_plan::SFlagId(nextSStage));
-                    qk.LoadKPipe(gK, gKScale, kDataOff, kScaleOff, nextKvStage);
-                    pv.LoadVPipe(gV, gVScale, vDataOff, vScaleOff, nextKvStage);
+                    if (direct) {
+                        qk.LoadKPipeDirect(gK, gKScale, a.directKTokenStride, a.directKScaleTokenStride, kDataOff,
+                                           kScaleOff, nextKvStage);
+                        pv.LoadVPipeDirect(gV, gVScale, a.directVTokenStride, a.directVScalePairStride, vDataOff,
+                                           vScaleOff, nextKvStage);
+                    } else {
+                        qk.LoadKPipe(gK, gKScale, kDataOff, kScaleOff, nextKvStage);
+                        pv.LoadVPipe(gV, gVScale, vDataOff, vScaleOff, nextKvStage);
+                    }
                     qk.ComputeQKPipe(kDataOff, kScaleOff, ubPlan.s + nextSStage * ubPlan.sBytes, sFlag, nextKvStage);
                 }
 

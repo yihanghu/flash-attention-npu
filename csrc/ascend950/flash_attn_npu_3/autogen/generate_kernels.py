@@ -123,7 +123,7 @@ def mxfp8_placeholder() -> Kernel:
     This TU still has to compile: it is the build-time proof that the shared MX
     layout contract parses under the device toolchain, that the MX fields of
     FwdLaunchArgs agree across both frontends, and that the production MX launch
-    ABI is the pinned 232-byte POD with production-only cross-core flag ids.
+    ABI is the pinned 352-byte POD with production-only cross-core flag ids.
     """
     content = (
         PRELUDE + "// v3 (950) native MXFP8 dispatch contract TU.\n"
@@ -141,7 +141,7 @@ def mxfp8_placeholder() -> Kernel:
         + 'static_assert(FaMx::ScaleRowBytes(80) == 4, "D=80 pads to four scale groups");\n'
         + "// Production MX launch ABI and cross-core flag-id budget (design doc 10.5\n"
         + "// decision 4): ids 0..6 only, id 7 is the debug-only readback.\n"
-        + 'static_assert(sizeof(FaMxFwd::MxFwdArgs) == 232, "production MX launch ABI");\n'
+        + 'static_assert(sizeof(FaMxFwd::MxFwdArgs) == 352, "production MX launch ABI");\n'
         + 'static_assert(fa950_mx_plan::kProductionFlagIdMax == 6U, "production flag ids 0..6");\n'
         + "static_assert(fa950_mx_plan::kProductionFlagIdMax < fa950_mx_plan::kFlagIdDebugReadback,\n"
         + '              "production never reaches the debug readback id");\n'

@@ -34,6 +34,7 @@
 #include "../../profiling/fa_profiled_command.hpp"
 #include "../attention_window.h"
 #include "../common/mxfp8/mx_fwd_args.hpp"
+#include "../common/mxfp8/mx_fwd_direct.hpp"
 #include "../common/mxfp8/mx_inference_only.hpp"
 #include "../common/mxfp8/mx_l1_plan.hpp"
 #include "../common/quant_mode.hpp"
@@ -784,6 +785,40 @@ mx_fwd_host(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, const
     const uint32_t kvGroupsPerPlane = kvSeqPad / 64U;
     const int64_t vScaleCols = (isTnd && !paged) ? vScaleBytes.size(2) : vScaleBytes.size(3);
 
+    mx_direct::DirectInputs directInputs{};
+    directInputs.q = &q;
+    directInputs.k = &k;
+    directInputs.v = &v;
+    directInputs.qScale = &qScaleBytes;
+    directInputs.kScale = &kScaleBytes;
+    directInputs.vScale = &vScaleBytes;
+    directInputs.pageTable = paged ? &pageTable : nullptr;
+    directInputs.isTnd = isTnd;
+    directInputs.isBnsd = isBnsd;
+    directInputs.paged = paged;
+    directInputs.capturing = capturing;
+    directInputs.batch = batch;
+    directInputs.numHeads = numHeads;
+    directInputs.numHeadsKv = numHeadsKv;
+    directInputs.seqlenQ = seqlenQ;
+    directInputs.pageBlock = pageBlock;
+    directInputs.pageTableCols = paged ? pageTable.size(1) : 0;
+    directInputs.dqk = static_cast<uint32_t>(dqk);
+    directInputs.dv = static_cast<uint32_t>(dv);
+    directInputs.dqkPad = dqkPad;
+    directInputs.dvPad = dvPad;
+    directInputs.kvTile = kvTile;
+    directInputs.kGroups = kGroups;
+    directInputs.taskHeads = taskHeads;
+    directInputs.headFusion = headFusion;
+    directInputs.effMaxQ = static_cast<uint32_t>(effMaxQ);
+    directInputs.kvLens = &kvLens;
+    directInputs.qOffsets = &qOffsets;
+    directInputs.kSrcOffsets = &kSrcOffsets;
+    directInputs.vScaleGroupOffsets = &vScaleGroupOffsets;
+    const mx_direct::DirectPlan directPlan = mx_direct::BuildDirectPlan(directInputs);
+    const bool direct = directPlan.available;
+
     // Allocate each canonical buffer with the zero / E8M0_ONE fill only when at
     // least one padded row or column survives the copies below. Buffers whose
     // full extent is overwritten skip the device fill entirely.
@@ -862,353 +897,363 @@ mx_fwd_host(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, const
     }
 
     // ── 5. canonical operands ──────────────────────────────────────────────
-    const auto byteOpts = q.options().dtype(at::kByte);
-    const auto allocCanon = [&](bool full, int64_t fill, std::vector<int64_t> sizes) {
-        return full ? at::empty(sizes, byteOpts) : at::full(sizes, fill, byteOpts);
-    };
-    const at::Tensor qCanon = allocCanon(qRowsFull, 0, {batch, taskHeads, qSeqPad, dqkPad});
-    const at::Tensor kCanon = allocCanon(kRowsFull, 0, {batch, numHeadsKv, kvSeqPad, dqkPad});
-    const at::Tensor vCanon = allocCanon(vRowsFull, 0, {batch, numHeadsKv, kvSeqPad, dvPad});
-    const at::Tensor qScaleCanon = allocCanon(qScaleFull, kE8M0One, {batch, taskHeads, qSeqPad, kGroups});
-    const at::Tensor kScaleCanon = allocCanon(kScaleFull, kE8M0One, {batch, numHeadsKv, kvSeqPad, kGroups});
-    const at::Tensor vScaleCanon = allocCanon(vScaleFull, kE8M0One, {batch, numHeadsKv, kvGroupsPerPlane, dvPad, 2});
+    at::Tensor qCanon, kCanon, vCanon, qScaleCanon, kScaleCanon, vScaleCanon;
+    if (!direct) {
+        const auto byteOpts = q.options().dtype(at::kByte);
+        const auto allocCanon = [&](bool full, int64_t fill, std::vector<int64_t> sizes) {
+            return full ? at::empty(sizes, byteOpts) : at::full(sizes, fill, byteOpts);
+        };
+        qCanon = allocCanon(qRowsFull, 0, {batch, taskHeads, qSeqPad, dqkPad});
+        kCanon = allocCanon(kRowsFull, 0, {batch, numHeadsKv, kvSeqPad, dqkPad});
+        vCanon = allocCanon(vRowsFull, 0, {batch, numHeadsKv, kvSeqPad, dvPad});
+        qScaleCanon = allocCanon(qScaleFull, kE8M0One, {batch, taskHeads, qSeqPad, kGroups});
+        kScaleCanon = allocCanon(kScaleFull, kE8M0One, {batch, numHeadsKv, kvSeqPad, kGroups});
+        vScaleCanon = allocCanon(vScaleFull, kE8M0One, {batch, numHeadsKv, kvGroupsPerPlane, dvPad, 2});
 
-    if (!capturing) {
-        if (isTnd) {
-            const at::Tensor qFlat = AsBytes(q);
-            const at::Tensor qScaleFlat = qScaleBytes.reshape({q.size(0), numHeads, static_cast<int64_t>(kGroups)});
-            if (headFusion > 1U) {
-                const int64_t qs0 = qFlat.stride(0);
-                const int64_t qs1 = qFlat.stride(1);
-                const int64_t qs2 = qFlat.stride(2);
-                const int64_t ps0 = qScaleFlat.stride(0);
-                const int64_t ps1 = qScaleFlat.stride(1);
-                const int64_t ps2 = qScaleFlat.stride(2);
-                const int64_t fusedHeads = static_cast<int64_t>(headFusion);
-                const int64_t tasks = static_cast<int64_t>(taskHeads);
-                for (int64_t b = 0; b < batch; ++b) {
-                    const int64_t qLen = qLens[b];
-                    if (qLen == 0) {
-                        continue;
-                    }
-                    const int64_t qOff = qOffsets[b];
-                    const at::Tensor qSrc =
-                        qFlat.narrow(0, qOff, qLen)
-                            .as_strided({tasks, fusedHeads, qLen, dqk}, {qs1 * fusedHeads, qs1, qs0, qs2});
-                    const at::Tensor qDst = qCanon.select(0, b).as_strided(
-                        {tasks, fusedHeads, qLen, dqk},
-                        {static_cast<int64_t>(qTile) * dqkPad, qLen * dqkPad, dqkPad, 1});
-                    qDst.copy_(qSrc);
-                    const at::Tensor sSrc = qScaleFlat.narrow(0, qOff, qLen)
-                                                .as_strided({tasks, fusedHeads, qLen, static_cast<int64_t>(kGroups)},
-                                                            {ps1 * fusedHeads, ps1, ps0, ps2});
-                    const at::Tensor sDst = qScaleCanon.select(0, b).as_strided(
-                        {tasks, fusedHeads, qLen, static_cast<int64_t>(kGroups)},
-                        {static_cast<int64_t>(qTile) * kGroups, qLen * kGroups, kGroups, 1});
-                    sDst.copy_(sSrc);
-                }
-            } else {
-                for (int64_t b = 0; b < batch; ++b) {
-                    const int64_t qLen = qLens[b];
-                    if (qLen == 0) {
-                        continue;
-                    }
-                    const int64_t qOff = qOffsets[b];
-                    const at::Tensor qRows = qFlat.narrow(0, qOff, qLen).transpose(0, 1);
-                    qCanon.select(0, b).narrow(1, 0, qLen).narrow(2, 0, dqk).copy_(qRows);
-                    const at::Tensor qScaleRows = qScaleFlat.narrow(0, qOff, qLen).transpose(0, 1);
-                    qScaleCanon.select(0, b).narrow(1, 0, qLen).copy_(qScaleRows);
-                }
-            }
-        } else {
-            const at::Tensor qBytes = AsBytes(q);
-            const at::Tensor src = isBnsd ? qBytes : qBytes.transpose(1, 2); // [B, Hq, Sq, dqk]
-            const at::Tensor qScaleFlat =
-                qScaleBytes.reshape({batch, numHeads, qScaleBytes.size(2), static_cast<int64_t>(kGroups)});
-            if (headFusion > 1U) {
-                const int64_t fusedHeads = static_cast<int64_t>(headFusion);
-                const int64_t tasks = static_cast<int64_t>(taskHeads);
-                const at::Tensor qSrc = src.as_strided(
-                    {batch, tasks, fusedHeads, seqlenQ, dqk},
-                    {src.stride(0), src.stride(1) * fusedHeads, src.stride(1), src.stride(2), src.stride(3)});
-                const at::Tensor qDst =
-                    qCanon.as_strided({batch, tasks, fusedHeads, seqlenQ, dqk},
-                                      {tasks * static_cast<int64_t>(qTile) * dqkPad,
-                                       static_cast<int64_t>(qTile) * dqkPad, seqlenQ * dqkPad, dqkPad, 1});
-                qDst.copy_(qSrc);
-                const at::Tensor sSrc =
-                    qScaleFlat.as_strided({batch, tasks, fusedHeads, seqlenQ, static_cast<int64_t>(kGroups)},
-                                          {qScaleFlat.stride(0), qScaleFlat.stride(1) * fusedHeads,
-                                           qScaleFlat.stride(1), qScaleFlat.stride(2), qScaleFlat.stride(3)});
-                const at::Tensor sDst =
-                    qScaleCanon.as_strided({batch, tasks, fusedHeads, seqlenQ, static_cast<int64_t>(kGroups)},
-                                           {tasks * static_cast<int64_t>(qTile) * kGroups,
-                                            static_cast<int64_t>(qTile) * kGroups, seqlenQ * kGroups, kGroups, 1});
-                sDst.copy_(sSrc);
-            } else {
-                qCanon.narrow(2, 0, seqlenQ).narrow(3, 0, dqk).copy_(src);
-                qScaleCanon.narrow(2, 0, seqlenQ).copy_(qScaleFlat.narrow(2, 0, seqlenQ));
-            }
-        }
-
-        // K / V data and scales, copied per batch with that batch's exact used
-        // extents (dense BSND/BNSD, paged gather, or packed TND rows/token slices).
-        const at::Tensor kDenseBytes = paged ? at::Tensor() : AsBytes(k);
-        const at::Tensor vDenseBytes = paged ? at::Tensor() : AsBytes(v);
-        const at::Tensor kPagedBytes = paged ? AsBytes(k) : at::Tensor();
-        const at::Tensor vPagedBytes = paged ? AsBytes(v) : at::Tensor();
-        const at::Tensor kScaleFlat =
-            (isTnd && !paged)
-                ? kScaleBytes.reshape({k.size(0), numHeadsKv, static_cast<int64_t>(kGroups)})
-                : kScaleBytes.reshape({batch, numHeadsKv, kScaleBytes.size(2), static_cast<int64_t>(kGroups)});
-        const int64_t maxBlocksPerSeq = paged ? pageTable.size(1) : 0;
-        for (int64_t b = 0; b < batch; ++b) {
-            const int64_t len = kvLens[b];
-            if (len == 0) {
-                continue;
-            }
-            at::Tensor kSrc;
-            at::Tensor vSrc;
-            if (paged) {
-                const int64_t nPages = (len + pageBlock - 1) / pageBlock;
-                TORCH_CHECK(nPages <= maxBlocksPerSeq, "page_table has ", maxBlocksPerSeq,
-                            " page columns but the KV lengths need ", nPages);
-                // Design doc 10.8: no host-side page-id range check. Valid entries
-                // must be in [0, numBlocks) like the shared BF16 path; out-of-range
-                // ids are undefined behaviour instead of being silently clamped.
-                const at::Tensor pageIdx = pageTable.select(0, b).narrow(0, 0, nPages).to(at::kLong);
-                const at::Tensor kPages =
-                    kPagedBytes.index_select(0, pageIdx).reshape({nPages * pageBlock, numHeadsKv, dqk});
-                const at::Tensor vPages =
-                    vPagedBytes.index_select(0, pageIdx).reshape({nPages * pageBlock, numHeadsKv, dv});
-                kSrc = kPages.narrow(0, 0, len).transpose(0, 1);
-                vSrc = vPages.narrow(0, 0, len).transpose(0, 1);
-            } else if (isTnd) {
-                const int64_t srcTok = kSrcOffsets[b];
-                kSrc = kDenseBytes.narrow(0, srcTok, len).transpose(0, 1);
-                vSrc = vDenseBytes.narrow(0, srcTok, len).transpose(0, 1);
-            } else if (isBnsd) {
-                kSrc = kDenseBytes.select(0, b).narrow(1, 0, len);
-                vSrc = vDenseBytes.select(0, b).narrow(1, 0, len);
-            } else {
-                kSrc = kDenseBytes.select(0, b).narrow(0, 0, len).transpose(0, 1);
-                vSrc = vDenseBytes.select(0, b).narrow(0, 0, len).transpose(0, 1);
-            }
-            kCanon.select(0, b).narrow(1, 0, len).narrow(2, 0, dqk).copy_(kSrc);
-            vCanon.select(0, b).narrow(1, 0, len).narrow(2, 0, dv).copy_(vSrc);
-            if (isTnd && !paged) {
-                const at::Tensor kScaleRows = kScaleFlat.narrow(0, kSrcOffsets[b], len).transpose(0, 1);
-                kScaleCanon.select(0, b).narrow(1, 0, len).copy_(kScaleRows);
-            } else {
-                const at::Tensor kScaleRows = kScaleFlat.select(0, b).narrow(1, 0, len);
-                kScaleCanon.select(0, b).narrow(1, 0, len).copy_(kScaleRows);
-            }
-            const int64_t usedGroupsB = (len + 63) / 64;
-            if (isTnd && !paged) {
-                const at::Tensor vScaleRows = vScaleBytes.narrow(0, vScaleGroupOffsets[b], usedGroupsB)
-                                                  .narrow(2, 0, vScaleCols)
-                                                  .permute({1, 0, 2, 3});
-                vScaleCanon.select(0, b).narrow(1, 0, usedGroupsB).narrow(2, 0, vScaleCols).copy_(vScaleRows);
-            } else {
-                const at::Tensor vScaleRows =
-                    vScaleBytes.select(0, b).narrow(1, 0, usedGroupsB).narrow(2, 0, vScaleCols);
-                vScaleCanon.select(0, b).narrow(1, 0, usedGroupsB).narrow(2, 0, vScaleCols).copy_(vScaleRows);
-            }
-        }
-    } else {
-        // Capture path: aclgraph-safe canonicalisation. Every gather uses
-        // device-side index tensors and masks padded / unused rows with the
-        // canonical zero / E8M0_ONE fill, so no host read of device values and
-        // no H2D copy is ever issued during capture.
-        const at::Tensor zeroFill = at::zeros({1}, byteOpts);
-        const at::Tensor oneFill = at::full({1}, kE8M0One, byteOpts);
-        const int64_t lastQ = q.size(0) - 1;
-
-        if (isTnd) {
-            if (qSeqPad > 0 && q.size(0) > 0) {
+        if (!capturing) {
+            if (isTnd) {
                 const at::Tensor qFlat = AsBytes(q);
                 const at::Tensor qScaleFlat = qScaleBytes.reshape({q.size(0), numHeads, static_cast<int64_t>(kGroups)});
-                const at::Tensor rowsQ = at::arange(static_cast<int64_t>(qSeqPad), longOpts);
-                for (int64_t b = 0; b < batch; ++b) {
-                    const at::Tensor idx = ClampLong(qOffsetsT[b] + rowsQ, 0, lastQ);
-                    const at::Tensor maskQ = rowsQ < qLensT[b];
-                    const at::Tensor gatheredQ = qFlat.index_select(0, idx);
-                    const at::Tensor maskedQ = at::where(maskQ.unsqueeze(1).unsqueeze(2), gatheredQ, zeroFill);
-                    qCanon.select(0, b).narrow(1, 0, qSeqPad).narrow(2, 0, dqk).copy_(maskedQ.transpose(0, 1));
-                    const at::Tensor gatheredS = qScaleFlat.index_select(0, idx);
-                    const at::Tensor maskedS = at::where(maskQ.unsqueeze(1).unsqueeze(2), gatheredS, oneFill);
-                    qScaleCanon.select(0, b).narrow(1, 0, qSeqPad).copy_(maskedS.transpose(0, 1));
-                }
-            }
-        } else {
-            const at::Tensor qBytes = AsBytes(q);
-            const at::Tensor src = isBnsd ? qBytes : qBytes.transpose(1, 2); // [B, Hq, Sq, dqk]
-            const at::Tensor qScaleFlat =
-                qScaleBytes.reshape({batch, numHeads, qScaleBytes.size(2), static_cast<int64_t>(kGroups)});
-            if (headFusion > 1U) {
-                const int64_t fusedHeads = static_cast<int64_t>(headFusion);
-                const int64_t tasks = static_cast<int64_t>(taskHeads);
-                const at::Tensor qSrc = src.as_strided(
-                    {batch, tasks, fusedHeads, seqlenQ, dqk},
-                    {src.stride(0), src.stride(1) * fusedHeads, src.stride(1), src.stride(2), src.stride(3)});
-                const at::Tensor qDst =
-                    qCanon.as_strided({batch, tasks, fusedHeads, seqlenQ, dqk},
-                                      {tasks * static_cast<int64_t>(qTile) * dqkPad,
-                                       static_cast<int64_t>(qTile) * dqkPad, seqlenQ * dqkPad, dqkPad, 1});
-                qDst.copy_(qSrc);
-                const at::Tensor sSrc =
-                    qScaleFlat.as_strided({batch, tasks, fusedHeads, seqlenQ, static_cast<int64_t>(kGroups)},
-                                          {qScaleFlat.stride(0), qScaleFlat.stride(1) * fusedHeads,
-                                           qScaleFlat.stride(1), qScaleFlat.stride(2), qScaleFlat.stride(3)});
-                const at::Tensor sDst =
-                    qScaleCanon.as_strided({batch, tasks, fusedHeads, seqlenQ, static_cast<int64_t>(kGroups)},
-                                           {tasks * static_cast<int64_t>(qTile) * kGroups,
-                                            static_cast<int64_t>(qTile) * kGroups, seqlenQ * kGroups, kGroups, 1});
-                sDst.copy_(sSrc);
-            } else {
-                qCanon.narrow(2, 0, seqlenQ).narrow(3, 0, dqk).copy_(src);
-                qScaleCanon.narrow(2, 0, seqlenQ).copy_(qScaleFlat.narrow(2, 0, seqlenQ));
-            }
-        }
-
-        if (isTnd && !paged) {
-            const int64_t totalK = k.size(0);
-            const at::Tensor kFlat = AsBytes(k);
-            const at::Tensor vFlat = AsBytes(v);
-            const at::Tensor kScaleFlat = kScaleBytes.reshape({totalK, numHeadsKv, static_cast<int64_t>(kGroups)});
-            const at::Tensor rowsKv = at::arange(static_cast<int64_t>(kvSeqPad), longOpts);
-            if (totalK > 0) {
-                for (int64_t b = 0; b < batch; ++b) {
-                    const at::Tensor idx = ClampLong(kSrcOffsetsT[b] + rowsKv, 0, totalK - 1);
-                    const at::Tensor maskK = rowsKv < kvLensT[b];
-                    const at::Tensor condK = maskK.unsqueeze(1).unsqueeze(2);
-                    const at::Tensor gatheredK = kFlat.index_select(0, idx);
-                    const at::Tensor maskedK = at::where(condK, gatheredK, zeroFill);
-                    kCanon.select(0, b).narrow(1, 0, kvSeqPad).narrow(2, 0, dqk).copy_(maskedK.transpose(0, 1));
-                    const at::Tensor gatheredV = vFlat.index_select(0, idx);
-                    const at::Tensor maskedV = at::where(condK, gatheredV, zeroFill);
-                    vCanon.select(0, b).narrow(1, 0, kvSeqPad).narrow(2, 0, dv).copy_(maskedV.transpose(0, 1));
-                    const at::Tensor gatheredS = kScaleFlat.index_select(0, idx);
-                    const at::Tensor maskedS = at::where(condK, gatheredS, oneFill);
-                    kScaleCanon.select(0, b).narrow(1, 0, kvSeqPad).copy_(maskedS.transpose(0, 1));
-                }
-            }
-            const int64_t vSlots = vScaleBytes.size(0);
-            if (vSlots > 0) {
-                const at::Tensor rowsG = at::arange(static_cast<int64_t>(kvGroupsPerPlane), longOpts);
-                for (int64_t b = 0; b < batch; ++b) {
-                    const at::Tensor idxG = ClampLong(vScaleGroupOffsetsT[b] + rowsG, 0, vSlots - 1);
-                    at::Tensor gathered =
-                        vScaleBytes.index_select(0, idxG).narrow(2, 0, vScaleCols).permute({1, 0, 2, 3});
-                    const at::Tensor maskG = (rowsG * 64) < kvLensT[b];
-                    gathered = at::where(maskG.unsqueeze(0).unsqueeze(2).unsqueeze(3), gathered, oneFill);
-                    vScaleCanon.select(0, b).narrow(1, 0, kvGroupsPerPlane).narrow(2, 0, vScaleCols).copy_(gathered);
-                }
-            }
-        } else {
-            // Dense BSND/BNSD or paged K/V + K scale, non-TND V scale.
-            const at::Tensor kScaleFlat =
-                kScaleBytes.reshape({batch, numHeadsKv, kScaleBytes.size(2), static_cast<int64_t>(kGroups)});
-            const int64_t kScaleCols = kScaleBytes.size(2);
-            const int64_t vSlots = vScaleBytes.size(2);
-            if (paged) {
-                const at::Tensor kPagedBytes = AsBytes(k);
-                const at::Tensor vPagedBytes = AsBytes(v);
-                const int64_t nPagesCap =
-                    std::min<int64_t>(pageTable.size(1), static_cast<int64_t>(CeilDivTo(kvSeqPad, pageBlock)));
-                if (nPagesCap > 0) {
-                    const int64_t pageRows = nPagesCap * pageBlock;
-                    const int64_t copyRows = std::min<int64_t>(pageRows, kvSeqPad);
-                    const at::Tensor rowsPage = at::arange(copyRows, longOpts);
+                if (headFusion > 1U) {
+                    const int64_t qs0 = qFlat.stride(0);
+                    const int64_t qs1 = qFlat.stride(1);
+                    const int64_t qs2 = qFlat.stride(2);
+                    const int64_t ps0 = qScaleFlat.stride(0);
+                    const int64_t ps1 = qScaleFlat.stride(1);
+                    const int64_t ps2 = qScaleFlat.stride(2);
+                    const int64_t fusedHeads = static_cast<int64_t>(headFusion);
+                    const int64_t tasks = static_cast<int64_t>(taskHeads);
                     for (int64_t b = 0; b < batch; ++b) {
-                        // Design doc 10.8: out-of-range ids are UB (no clamp).
-                        const at::Tensor pageId = pageTable.select(0, b).narrow(0, 0, nPagesCap).to(at::kLong);
-                        const at::Tensor kPages = kPagedBytes.index_select(0, pageId)
-                                                      .reshape({pageRows, numHeadsKv, dqk})
-                                                      .narrow(0, 0, copyRows);
-                        const at::Tensor vPages = vPagedBytes.index_select(0, pageId)
-                                                      .reshape({pageRows, numHeadsKv, dv})
-                                                      .narrow(0, 0, copyRows);
-                        const at::Tensor condK = (rowsPage < kvLensT[b]).unsqueeze(1).unsqueeze(2);
-                        kCanon.select(0, b)
-                            .narrow(1, 0, copyRows)
-                            .narrow(2, 0, dqk)
-                            .copy_(at::where(condK, kPages, zeroFill).transpose(0, 1));
-                        vCanon.select(0, b)
-                            .narrow(1, 0, copyRows)
-                            .narrow(2, 0, dv)
-                            .copy_(at::where(condK, vPages, zeroFill).transpose(0, 1));
+                        const int64_t qLen = qLens[b];
+                        if (qLen == 0) {
+                            continue;
+                        }
+                        const int64_t qOff = qOffsets[b];
+                        const at::Tensor qSrc =
+                            qFlat.narrow(0, qOff, qLen)
+                                .as_strided({tasks, fusedHeads, qLen, dqk}, {qs1 * fusedHeads, qs1, qs0, qs2});
+                        const at::Tensor qDst = qCanon.select(0, b).as_strided(
+                            {tasks, fusedHeads, qLen, dqk},
+                            {static_cast<int64_t>(qTile) * dqkPad, qLen * dqkPad, dqkPad, 1});
+                        qDst.copy_(qSrc);
+                        const at::Tensor sSrc =
+                            qScaleFlat.narrow(0, qOff, qLen)
+                                .as_strided({tasks, fusedHeads, qLen, static_cast<int64_t>(kGroups)},
+                                            {ps1 * fusedHeads, ps1, ps0, ps2});
+                        const at::Tensor sDst = qScaleCanon.select(0, b).as_strided(
+                            {tasks, fusedHeads, qLen, static_cast<int64_t>(kGroups)},
+                            {static_cast<int64_t>(qTile) * kGroups, qLen * kGroups, kGroups, 1});
+                        sDst.copy_(sSrc);
+                    }
+                } else {
+                    for (int64_t b = 0; b < batch; ++b) {
+                        const int64_t qLen = qLens[b];
+                        if (qLen == 0) {
+                            continue;
+                        }
+                        const int64_t qOff = qOffsets[b];
+                        const at::Tensor qRows = qFlat.narrow(0, qOff, qLen).transpose(0, 1);
+                        qCanon.select(0, b).narrow(1, 0, qLen).narrow(2, 0, dqk).copy_(qRows);
+                        const at::Tensor qScaleRows = qScaleFlat.narrow(0, qOff, qLen).transpose(0, 1);
+                        qScaleCanon.select(0, b).narrow(1, 0, qLen).copy_(qScaleRows);
                     }
                 }
             } else {
-                const at::Tensor kDenseBytes = AsBytes(k);
-                const at::Tensor vDenseBytes = AsBytes(v);
-                // Capture dense static bound; kvSeqPad covers the whole capacity,
-                // so copyKv is capKv (or its tile-rounded upper bound).
-                const int64_t copyKv = std::min<int64_t>(capKv, kvSeqPad);
-                if (copyKv > 0) {
-                    const at::Tensor rowsKv = at::arange(copyKv, longOpts);
-                    const at::Tensor idx = ClampLong(rowsKv, 0, capKv - 1);
+                const at::Tensor qBytes = AsBytes(q);
+                const at::Tensor src = isBnsd ? qBytes : qBytes.transpose(1, 2); // [B, Hq, Sq, dqk]
+                const at::Tensor qScaleFlat =
+                    qScaleBytes.reshape({batch, numHeads, qScaleBytes.size(2), static_cast<int64_t>(kGroups)});
+                if (headFusion > 1U) {
+                    const int64_t fusedHeads = static_cast<int64_t>(headFusion);
+                    const int64_t tasks = static_cast<int64_t>(taskHeads);
+                    const at::Tensor qSrc = src.as_strided(
+                        {batch, tasks, fusedHeads, seqlenQ, dqk},
+                        {src.stride(0), src.stride(1) * fusedHeads, src.stride(1), src.stride(2), src.stride(3)});
+                    const at::Tensor qDst =
+                        qCanon.as_strided({batch, tasks, fusedHeads, seqlenQ, dqk},
+                                          {tasks * static_cast<int64_t>(qTile) * dqkPad,
+                                           static_cast<int64_t>(qTile) * dqkPad, seqlenQ * dqkPad, dqkPad, 1});
+                    qDst.copy_(qSrc);
+                    const at::Tensor sSrc =
+                        qScaleFlat.as_strided({batch, tasks, fusedHeads, seqlenQ, static_cast<int64_t>(kGroups)},
+                                              {qScaleFlat.stride(0), qScaleFlat.stride(1) * fusedHeads,
+                                               qScaleFlat.stride(1), qScaleFlat.stride(2), qScaleFlat.stride(3)});
+                    const at::Tensor sDst =
+                        qScaleCanon.as_strided({batch, tasks, fusedHeads, seqlenQ, static_cast<int64_t>(kGroups)},
+                                               {tasks * static_cast<int64_t>(qTile) * kGroups,
+                                                static_cast<int64_t>(qTile) * kGroups, seqlenQ * kGroups, kGroups, 1});
+                    sDst.copy_(sSrc);
+                } else {
+                    qCanon.narrow(2, 0, seqlenQ).narrow(3, 0, dqk).copy_(src);
+                    qScaleCanon.narrow(2, 0, seqlenQ).copy_(qScaleFlat.narrow(2, 0, seqlenQ));
+                }
+            }
+
+            // K / V data and scales, copied per batch with that batch's exact used
+            // extents (dense BSND/BNSD, paged gather, or packed TND rows/token slices).
+            const at::Tensor kDenseBytes = paged ? at::Tensor() : AsBytes(k);
+            const at::Tensor vDenseBytes = paged ? at::Tensor() : AsBytes(v);
+            const at::Tensor kPagedBytes = paged ? AsBytes(k) : at::Tensor();
+            const at::Tensor vPagedBytes = paged ? AsBytes(v) : at::Tensor();
+            const at::Tensor kScaleFlat =
+                (isTnd && !paged)
+                    ? kScaleBytes.reshape({k.size(0), numHeadsKv, static_cast<int64_t>(kGroups)})
+                    : kScaleBytes.reshape({batch, numHeadsKv, kScaleBytes.size(2), static_cast<int64_t>(kGroups)});
+            const int64_t maxBlocksPerSeq = paged ? pageTable.size(1) : 0;
+            for (int64_t b = 0; b < batch; ++b) {
+                const int64_t len = kvLens[b];
+                if (len == 0) {
+                    continue;
+                }
+                at::Tensor kSrc;
+                at::Tensor vSrc;
+                if (paged) {
+                    const int64_t nPages = (len + pageBlock - 1) / pageBlock;
+                    TORCH_CHECK(nPages <= maxBlocksPerSeq, "page_table has ", maxBlocksPerSeq,
+                                " page columns but the KV lengths need ", nPages);
+                    // Design doc 10.8: no host-side page-id range check. Valid entries
+                    // must be in [0, numBlocks) like the shared BF16 path; out-of-range
+                    // ids are undefined behaviour instead of being silently clamped.
+                    const at::Tensor pageIdx = pageTable.select(0, b).narrow(0, 0, nPages).to(at::kLong);
+                    const at::Tensor kPages =
+                        kPagedBytes.index_select(0, pageIdx).reshape({nPages * pageBlock, numHeadsKv, dqk});
+                    const at::Tensor vPages =
+                        vPagedBytes.index_select(0, pageIdx).reshape({nPages * pageBlock, numHeadsKv, dv});
+                    kSrc = kPages.narrow(0, 0, len).transpose(0, 1);
+                    vSrc = vPages.narrow(0, 0, len).transpose(0, 1);
+                } else if (isTnd) {
+                    const int64_t srcTok = kSrcOffsets[b];
+                    kSrc = kDenseBytes.narrow(0, srcTok, len).transpose(0, 1);
+                    vSrc = vDenseBytes.narrow(0, srcTok, len).transpose(0, 1);
+                } else if (isBnsd) {
+                    kSrc = kDenseBytes.select(0, b).narrow(1, 0, len);
+                    vSrc = vDenseBytes.select(0, b).narrow(1, 0, len);
+                } else {
+                    kSrc = kDenseBytes.select(0, b).narrow(0, 0, len).transpose(0, 1);
+                    vSrc = vDenseBytes.select(0, b).narrow(0, 0, len).transpose(0, 1);
+                }
+                kCanon.select(0, b).narrow(1, 0, len).narrow(2, 0, dqk).copy_(kSrc);
+                vCanon.select(0, b).narrow(1, 0, len).narrow(2, 0, dv).copy_(vSrc);
+                if (isTnd && !paged) {
+                    const at::Tensor kScaleRows = kScaleFlat.narrow(0, kSrcOffsets[b], len).transpose(0, 1);
+                    kScaleCanon.select(0, b).narrow(1, 0, len).copy_(kScaleRows);
+                } else {
+                    const at::Tensor kScaleRows = kScaleFlat.select(0, b).narrow(1, 0, len);
+                    kScaleCanon.select(0, b).narrow(1, 0, len).copy_(kScaleRows);
+                }
+                const int64_t usedGroupsB = (len + 63) / 64;
+                if (isTnd && !paged) {
+                    const at::Tensor vScaleRows = vScaleBytes.narrow(0, vScaleGroupOffsets[b], usedGroupsB)
+                                                      .narrow(2, 0, vScaleCols)
+                                                      .permute({1, 0, 2, 3});
+                    vScaleCanon.select(0, b).narrow(1, 0, usedGroupsB).narrow(2, 0, vScaleCols).copy_(vScaleRows);
+                } else {
+                    const at::Tensor vScaleRows =
+                        vScaleBytes.select(0, b).narrow(1, 0, usedGroupsB).narrow(2, 0, vScaleCols);
+                    vScaleCanon.select(0, b).narrow(1, 0, usedGroupsB).narrow(2, 0, vScaleCols).copy_(vScaleRows);
+                }
+            }
+        } else {
+            // Capture path: aclgraph-safe canonicalisation. Every gather uses
+            // device-side index tensors and masks padded / unused rows with the
+            // canonical zero / E8M0_ONE fill, so no host read of device values and
+            // no H2D copy is ever issued during capture.
+            const at::Tensor zeroFill = at::zeros({1}, byteOpts);
+            const at::Tensor oneFill = at::full({1}, kE8M0One, byteOpts);
+            const int64_t lastQ = q.size(0) - 1;
+
+            if (isTnd) {
+                if (qSeqPad > 0 && q.size(0) > 0) {
+                    const at::Tensor qFlat = AsBytes(q);
+                    const at::Tensor qScaleFlat =
+                        qScaleBytes.reshape({q.size(0), numHeads, static_cast<int64_t>(kGroups)});
+                    const at::Tensor rowsQ = at::arange(static_cast<int64_t>(qSeqPad), longOpts);
                     for (int64_t b = 0; b < batch; ++b) {
-                        const at::Tensor maskKv = rowsKv < kvLensT[b];
-                        if (isBnsd) {
-                            const at::Tensor condB = maskKv.unsqueeze(0).unsqueeze(2);
-                            const at::Tensor kB = kDenseBytes.select(0, b).index_select(1, idx);
-                            const at::Tensor vB = vDenseBytes.select(0, b).index_select(1, idx);
+                        const at::Tensor idx = ClampLong(qOffsetsT[b] + rowsQ, 0, lastQ);
+                        const at::Tensor maskQ = rowsQ < qLensT[b];
+                        const at::Tensor gatheredQ = qFlat.index_select(0, idx);
+                        const at::Tensor maskedQ = at::where(maskQ.unsqueeze(1).unsqueeze(2), gatheredQ, zeroFill);
+                        qCanon.select(0, b).narrow(1, 0, qSeqPad).narrow(2, 0, dqk).copy_(maskedQ.transpose(0, 1));
+                        const at::Tensor gatheredS = qScaleFlat.index_select(0, idx);
+                        const at::Tensor maskedS = at::where(maskQ.unsqueeze(1).unsqueeze(2), gatheredS, oneFill);
+                        qScaleCanon.select(0, b).narrow(1, 0, qSeqPad).copy_(maskedS.transpose(0, 1));
+                    }
+                }
+            } else {
+                const at::Tensor qBytes = AsBytes(q);
+                const at::Tensor src = isBnsd ? qBytes : qBytes.transpose(1, 2); // [B, Hq, Sq, dqk]
+                const at::Tensor qScaleFlat =
+                    qScaleBytes.reshape({batch, numHeads, qScaleBytes.size(2), static_cast<int64_t>(kGroups)});
+                if (headFusion > 1U) {
+                    const int64_t fusedHeads = static_cast<int64_t>(headFusion);
+                    const int64_t tasks = static_cast<int64_t>(taskHeads);
+                    const at::Tensor qSrc = src.as_strided(
+                        {batch, tasks, fusedHeads, seqlenQ, dqk},
+                        {src.stride(0), src.stride(1) * fusedHeads, src.stride(1), src.stride(2), src.stride(3)});
+                    const at::Tensor qDst =
+                        qCanon.as_strided({batch, tasks, fusedHeads, seqlenQ, dqk},
+                                          {tasks * static_cast<int64_t>(qTile) * dqkPad,
+                                           static_cast<int64_t>(qTile) * dqkPad, seqlenQ * dqkPad, dqkPad, 1});
+                    qDst.copy_(qSrc);
+                    const at::Tensor sSrc =
+                        qScaleFlat.as_strided({batch, tasks, fusedHeads, seqlenQ, static_cast<int64_t>(kGroups)},
+                                              {qScaleFlat.stride(0), qScaleFlat.stride(1) * fusedHeads,
+                                               qScaleFlat.stride(1), qScaleFlat.stride(2), qScaleFlat.stride(3)});
+                    const at::Tensor sDst =
+                        qScaleCanon.as_strided({batch, tasks, fusedHeads, seqlenQ, static_cast<int64_t>(kGroups)},
+                                               {tasks * static_cast<int64_t>(qTile) * kGroups,
+                                                static_cast<int64_t>(qTile) * kGroups, seqlenQ * kGroups, kGroups, 1});
+                    sDst.copy_(sSrc);
+                } else {
+                    qCanon.narrow(2, 0, seqlenQ).narrow(3, 0, dqk).copy_(src);
+                    qScaleCanon.narrow(2, 0, seqlenQ).copy_(qScaleFlat.narrow(2, 0, seqlenQ));
+                }
+            }
+
+            if (isTnd && !paged) {
+                const int64_t totalK = k.size(0);
+                const at::Tensor kFlat = AsBytes(k);
+                const at::Tensor vFlat = AsBytes(v);
+                const at::Tensor kScaleFlat = kScaleBytes.reshape({totalK, numHeadsKv, static_cast<int64_t>(kGroups)});
+                const at::Tensor rowsKv = at::arange(static_cast<int64_t>(kvSeqPad), longOpts);
+                if (totalK > 0) {
+                    for (int64_t b = 0; b < batch; ++b) {
+                        const at::Tensor idx = ClampLong(kSrcOffsetsT[b] + rowsKv, 0, totalK - 1);
+                        const at::Tensor maskK = rowsKv < kvLensT[b];
+                        const at::Tensor condK = maskK.unsqueeze(1).unsqueeze(2);
+                        const at::Tensor gatheredK = kFlat.index_select(0, idx);
+                        const at::Tensor maskedK = at::where(condK, gatheredK, zeroFill);
+                        kCanon.select(0, b).narrow(1, 0, kvSeqPad).narrow(2, 0, dqk).copy_(maskedK.transpose(0, 1));
+                        const at::Tensor gatheredV = vFlat.index_select(0, idx);
+                        const at::Tensor maskedV = at::where(condK, gatheredV, zeroFill);
+                        vCanon.select(0, b).narrow(1, 0, kvSeqPad).narrow(2, 0, dv).copy_(maskedV.transpose(0, 1));
+                        const at::Tensor gatheredS = kScaleFlat.index_select(0, idx);
+                        const at::Tensor maskedS = at::where(condK, gatheredS, oneFill);
+                        kScaleCanon.select(0, b).narrow(1, 0, kvSeqPad).copy_(maskedS.transpose(0, 1));
+                    }
+                }
+                const int64_t vSlots = vScaleBytes.size(0);
+                if (vSlots > 0) {
+                    const at::Tensor rowsG = at::arange(static_cast<int64_t>(kvGroupsPerPlane), longOpts);
+                    for (int64_t b = 0; b < batch; ++b) {
+                        const at::Tensor idxG = ClampLong(vScaleGroupOffsetsT[b] + rowsG, 0, vSlots - 1);
+                        at::Tensor gathered =
+                            vScaleBytes.index_select(0, idxG).narrow(2, 0, vScaleCols).permute({1, 0, 2, 3});
+                        const at::Tensor maskG = (rowsG * 64) < kvLensT[b];
+                        gathered = at::where(maskG.unsqueeze(0).unsqueeze(2).unsqueeze(3), gathered, oneFill);
+                        vScaleCanon.select(0, b)
+                            .narrow(1, 0, kvGroupsPerPlane)
+                            .narrow(2, 0, vScaleCols)
+                            .copy_(gathered);
+                    }
+                }
+            } else {
+                // Dense BSND/BNSD or paged K/V + K scale, non-TND V scale.
+                const at::Tensor kScaleFlat =
+                    kScaleBytes.reshape({batch, numHeadsKv, kScaleBytes.size(2), static_cast<int64_t>(kGroups)});
+                const int64_t kScaleCols = kScaleBytes.size(2);
+                const int64_t vSlots = vScaleBytes.size(2);
+                if (paged) {
+                    const at::Tensor kPagedBytes = AsBytes(k);
+                    const at::Tensor vPagedBytes = AsBytes(v);
+                    const int64_t nPagesCap =
+                        std::min<int64_t>(pageTable.size(1), static_cast<int64_t>(CeilDivTo(kvSeqPad, pageBlock)));
+                    if (nPagesCap > 0) {
+                        const int64_t pageRows = nPagesCap * pageBlock;
+                        const int64_t copyRows = std::min<int64_t>(pageRows, kvSeqPad);
+                        const at::Tensor rowsPage = at::arange(copyRows, longOpts);
+                        for (int64_t b = 0; b < batch; ++b) {
+                            // Design doc 10.8: out-of-range ids are UB (no clamp).
+                            const at::Tensor pageId = pageTable.select(0, b).narrow(0, 0, nPagesCap).to(at::kLong);
+                            const at::Tensor kPages = kPagedBytes.index_select(0, pageId)
+                                                          .reshape({pageRows, numHeadsKv, dqk})
+                                                          .narrow(0, 0, copyRows);
+                            const at::Tensor vPages = vPagedBytes.index_select(0, pageId)
+                                                          .reshape({pageRows, numHeadsKv, dv})
+                                                          .narrow(0, 0, copyRows);
+                            const at::Tensor condK = (rowsPage < kvLensT[b]).unsqueeze(1).unsqueeze(2);
                             kCanon.select(0, b)
-                                .narrow(1, 0, copyKv)
+                                .narrow(1, 0, copyRows)
                                 .narrow(2, 0, dqk)
-                                .copy_(at::where(condB, kB, zeroFill));
+                                .copy_(at::where(condK, kPages, zeroFill).transpose(0, 1));
                             vCanon.select(0, b)
-                                .narrow(1, 0, copyKv)
+                                .narrow(1, 0, copyRows)
                                 .narrow(2, 0, dv)
-                                .copy_(at::where(condB, vB, zeroFill));
-                        } else {
-                            const at::Tensor condS = maskKv.unsqueeze(1).unsqueeze(2);
-                            const at::Tensor kB = kDenseBytes.select(0, b).index_select(0, idx);
-                            const at::Tensor vB = vDenseBytes.select(0, b).index_select(0, idx);
-                            kCanon.select(0, b)
-                                .narrow(1, 0, copyKv)
-                                .narrow(2, 0, dqk)
-                                .copy_(at::where(condS, kB, zeroFill).transpose(0, 1));
-                            vCanon.select(0, b)
-                                .narrow(1, 0, copyKv)
-                                .narrow(2, 0, dv)
-                                .copy_(at::where(condS, vB, zeroFill).transpose(0, 1));
+                                .copy_(at::where(condK, vPages, zeroFill).transpose(0, 1));
+                        }
+                    }
+                } else {
+                    const at::Tensor kDenseBytes = AsBytes(k);
+                    const at::Tensor vDenseBytes = AsBytes(v);
+                    // Capture dense static bound; kvSeqPad covers the whole capacity,
+                    // so copyKv is capKv (or its tile-rounded upper bound).
+                    const int64_t copyKv = std::min<int64_t>(capKv, kvSeqPad);
+                    if (copyKv > 0) {
+                        const at::Tensor rowsKv = at::arange(copyKv, longOpts);
+                        const at::Tensor idx = ClampLong(rowsKv, 0, capKv - 1);
+                        for (int64_t b = 0; b < batch; ++b) {
+                            const at::Tensor maskKv = rowsKv < kvLensT[b];
+                            if (isBnsd) {
+                                const at::Tensor condB = maskKv.unsqueeze(0).unsqueeze(2);
+                                const at::Tensor kB = kDenseBytes.select(0, b).index_select(1, idx);
+                                const at::Tensor vB = vDenseBytes.select(0, b).index_select(1, idx);
+                                kCanon.select(0, b)
+                                    .narrow(1, 0, copyKv)
+                                    .narrow(2, 0, dqk)
+                                    .copy_(at::where(condB, kB, zeroFill));
+                                vCanon.select(0, b)
+                                    .narrow(1, 0, copyKv)
+                                    .narrow(2, 0, dv)
+                                    .copy_(at::where(condB, vB, zeroFill));
+                            } else {
+                                const at::Tensor condS = maskKv.unsqueeze(1).unsqueeze(2);
+                                const at::Tensor kB = kDenseBytes.select(0, b).index_select(0, idx);
+                                const at::Tensor vB = vDenseBytes.select(0, b).index_select(0, idx);
+                                kCanon.select(0, b)
+                                    .narrow(1, 0, copyKv)
+                                    .narrow(2, 0, dqk)
+                                    .copy_(at::where(condS, kB, zeroFill).transpose(0, 1));
+                                vCanon.select(0, b)
+                                    .narrow(1, 0, copyKv)
+                                    .narrow(2, 0, dv)
+                                    .copy_(at::where(condS, vB, zeroFill).transpose(0, 1));
+                            }
                         }
                     }
                 }
-            }
-            const int64_t copyK = std::min<int64_t>(kScaleCols, kvSeqPad);
-            if (copyK > 0) {
-                const at::Tensor rowsK = at::arange(copyK, longOpts);
-                const at::Tensor idxK = ClampLong(rowsK, 0, kScaleCols - 1);
-                for (int64_t b = 0; b < batch; ++b) {
-                    const at::Tensor gathered = kScaleFlat.select(0, b).index_select(1, idxK);
-                    const at::Tensor cond = (rowsK < kvLensT[b]).unsqueeze(0).unsqueeze(2);
-                    kScaleCanon.select(0, b).narrow(1, 0, copyK).copy_(at::where(cond, gathered, oneFill));
+                const int64_t copyK = std::min<int64_t>(kScaleCols, kvSeqPad);
+                if (copyK > 0) {
+                    const at::Tensor rowsK = at::arange(copyK, longOpts);
+                    const at::Tensor idxK = ClampLong(rowsK, 0, kScaleCols - 1);
+                    for (int64_t b = 0; b < batch; ++b) {
+                        const at::Tensor gathered = kScaleFlat.select(0, b).index_select(1, idxK);
+                        const at::Tensor cond = (rowsK < kvLensT[b]).unsqueeze(0).unsqueeze(2);
+                        kScaleCanon.select(0, b).narrow(1, 0, copyK).copy_(at::where(cond, gathered, oneFill));
+                    }
                 }
-            }
-            const int64_t copyG = std::min<int64_t>(vSlots, kvGroupsPerPlane);
-            if (copyG > 0) {
-                const at::Tensor rowsG = at::arange(copyG, longOpts);
-                const at::Tensor idxG = ClampLong(rowsG, 0, vSlots - 1);
-                for (int64_t b = 0; b < batch; ++b) {
-                    const at::Tensor gathered = vScaleBytes.select(0, b).index_select(1, idxG).narrow(2, 0, vScaleCols);
-                    const at::Tensor cond = ((rowsG * 64) < kvLensT[b]).unsqueeze(0).unsqueeze(2).unsqueeze(3);
-                    vScaleCanon.select(0, b)
-                        .narrow(1, 0, copyG)
-                        .narrow(2, 0, vScaleCols)
-                        .copy_(at::where(cond, gathered, oneFill));
+                const int64_t copyG = std::min<int64_t>(vSlots, kvGroupsPerPlane);
+                if (copyG > 0) {
+                    const at::Tensor rowsG = at::arange(copyG, longOpts);
+                    const at::Tensor idxG = ClampLong(rowsG, 0, vSlots - 1);
+                    for (int64_t b = 0; b < batch; ++b) {
+                        const at::Tensor gathered =
+                            vScaleBytes.select(0, b).index_select(1, idxG).narrow(2, 0, vScaleCols);
+                        const at::Tensor cond = ((rowsG * 64) < kvLensT[b]).unsqueeze(0).unsqueeze(2).unsqueeze(3);
+                        vScaleCanon.select(0, b)
+                            .narrow(1, 0, copyG)
+                            .narrow(2, 0, vScaleCols)
+                            .copy_(at::where(cond, gathered, oneFill));
+                    }
                 }
+                (void)lastQ;
             }
-            (void)lastQ;
         }
     }
 
     // ── 7. per-batch device metadata ───────────────────────────────────────
     at::Tensor seqlenMeta;
     at::Tensor tokenBase;
+    at::Tensor directMeta;
     if (!capturing) {
         const at::Tensor seqlenMetaCpu = at::empty({batch, 2}, at::device(at::kCPU).dtype(at::kInt));
         const at::Tensor tokenBaseCpu = at::empty({batch, 2}, at::device(at::kCPU).dtype(at::kLong));
@@ -1245,6 +1290,12 @@ mx_fwd_host(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, const
             lseBase = idx * (numHeads * seqlenQ);
         }
         tokenBase = at::stack({outBase, lseBase}, 1).contiguous();
+    }
+    if (direct && directPlan.metaNeeded) {
+        const at::Tensor metaCpu = at::empty({batch, 3}, at::device(at::kCPU).dtype(at::kLong));
+        int64_t* metaPtr = metaCpu.data_ptr<int64_t>();
+        std::copy(directPlan.meta.begin(), directPlan.meta.end(), metaPtr);
+        directMeta = metaCpu.to(q.device());
     }
 
     // ── 8. FlashDecode split (BF16-aligned eligibility / policy) ──────────
@@ -1301,12 +1352,12 @@ mx_fwd_host(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, const
 
     // ── 10. launch ABI ─────────────────────────────────────────────────────
     MxFwdArgs args{};
-    args.qAddr = AddrOf(qCanon);
-    args.qScaleAddr = AddrOf(qScaleCanon);
-    args.kAddr = AddrOf(kCanon);
-    args.kScaleAddr = AddrOf(kScaleCanon);
-    args.vAddr = AddrOf(vCanon);
-    args.vScaleAddr = AddrOf(vScaleCanon);
+    args.qAddr = direct ? reinterpret_cast<uint64_t>(q.data_ptr()) : AddrOf(qCanon);
+    args.qScaleAddr = direct ? AddrOf(qScaleBytes) : AddrOf(qScaleCanon);
+    args.kAddr = direct ? reinterpret_cast<uint64_t>(k.data_ptr()) : AddrOf(kCanon);
+    args.kScaleAddr = direct ? AddrOf(kScaleBytes) : AddrOf(kScaleCanon);
+    args.vAddr = direct ? reinterpret_cast<uint64_t>(v.data_ptr()) : AddrOf(vCanon);
+    args.vScaleAddr = direct ? AddrOf(vScaleBytes) : AddrOf(vScaleCanon);
     args.outAddr = AddrOf(out);
     args.lseAddr = return_lse ? AddrOf(softmaxlse) : 0U;
     args.partialOAddr = flashDecode ? AddrOf(partialO) : 0U;
@@ -1348,6 +1399,9 @@ mx_fwd_host(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, const
     args.kvTilesPerSplit = kvTilesPerSplit;
     args.partialLayout = isTnd ? 1U : 0U;
     args.headFusion = headFusion;
+    mx_direct::ApplyDirectArgs(args, directPlan,
+                               (direct && directPlan.metaNeeded) ? AddrOf(directMeta) : static_cast<uint64_t>(0),
+                               (direct && paged) ? AddrOf(pageTable) : static_cast<uint64_t>(0));
 
     const auto forwardAttrs =
         FA_DFX_ATTRS({"causal", is_causal}, {"window_size", fa_profile::WindowSize{windowLeft, windowRight}},
@@ -1363,14 +1417,14 @@ mx_fwd_host(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, const
     fwdArgs.lse_mode = return_lse;
     fwdArgs.has_softcap = softcap > 0.0f;
     fwdArgs.paged_kv = paged;
-    fwdArgs.q_device = reinterpret_cast<uint8_t*>(qCanon.data_ptr());
-    fwdArgs.k_device = reinterpret_cast<uint8_t*>(kCanon.data_ptr());
-    fwdArgs.v_device = reinterpret_cast<uint8_t*>(vCanon.data_ptr());
+    fwdArgs.q_device = reinterpret_cast<uint8_t*>(direct ? q.data_ptr() : qCanon.data_ptr());
+    fwdArgs.k_device = reinterpret_cast<uint8_t*>(direct ? k.data_ptr() : kCanon.data_ptr());
+    fwdArgs.v_device = reinterpret_cast<uint8_t*>(direct ? v.data_ptr() : vCanon.data_ptr());
     fwdArgs.o_device = reinterpret_cast<uint8_t*>(out.data_ptr());
     fwdArgs.lse_device = return_lse ? reinterpret_cast<uint8_t*>(softmaxlse.data_ptr()) : nullptr;
-    fwdArgs.q_mx_scale_device = reinterpret_cast<uint8_t*>(qScaleCanon.data_ptr());
-    fwdArgs.k_mx_scale_device = reinterpret_cast<uint8_t*>(kScaleCanon.data_ptr());
-    fwdArgs.v_mx_scale_device = reinterpret_cast<uint8_t*>(vScaleCanon.data_ptr());
+    fwdArgs.q_mx_scale_device = reinterpret_cast<uint8_t*>(direct ? qScaleBytes.data_ptr() : qScaleCanon.data_ptr());
+    fwdArgs.k_mx_scale_device = reinterpret_cast<uint8_t*>(direct ? kScaleBytes.data_ptr() : kScaleCanon.data_ptr());
+    fwdArgs.v_mx_scale_device = reinterpret_cast<uint8_t*>(direct ? vScaleBytes.data_ptr() : vScaleCanon.data_ptr());
     fwdArgs.mx_args = args;
 
     fa_profile::RunAiCore(
@@ -1525,6 +1579,13 @@ mx_fwd_host(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, const
                                out, softmaxlse, partialO, partialLse, mxMetadata, outBackup, lseBackup}) {
         if (tensor.defined()) {
             c10_npu::NPUCachingAllocator::recordStream(tensor.storage().data_ptr(), current);
+        }
+    }
+    if (direct) {
+        for (const auto& tensor : {q, k, v, mx_scale_q, mx_scale_k, mx_scale_v, pageTable, directMeta}) {
+            if (tensor.defined()) {
+                c10_npu::NPUCachingAllocator::recordStream(tensor.storage().data_ptr(), current);
+            }
         }
     }
 

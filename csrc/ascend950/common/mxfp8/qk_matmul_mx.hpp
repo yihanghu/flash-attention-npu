@@ -63,6 +63,54 @@ class BlockQkMatmulMx {
         AscendC::PipeBarrier<PIPE_ALL>();
     }
 
+    // Direct-read Q load (eager path, directMode == 1).
+    //
+    // Same L1 destination layouts as LoadQ, but the GM operands are the
+    // caller's native tensors with arbitrary (validated) row strides. The
+    // source layouts are built explicitly so the CATLASS copies read the
+    // runtime row / scale strides (in bytes == elements for 1-byte types)
+    // instead of the packed dqkPad / kGroups strides. The destination tensor
+    // keeps the full qRows_ shape so the zN / zZ fractal strides still match
+    // the L1 consumer; the L1 base is pre-offset to the first destination row
+    // (zN row R sits at R * 32 bytes, zZ row offset via L1ScaleOffsetA).
+    // No barrier here: the caller emits one PIPE_ALL after all Q heads.
+    __aicore__ inline void LoadQDirectDataRows(AscendC::GlobalTensor<ElementData> qGm, uint32_t rows,
+                                               uint32_t dataRowStride, uint32_t l1RowStart)
+    {
+        if (rows == 0U) {
+            return;
+        }
+        CopyGmToL1RowZn{}(RtL1(resource_.l1Buf.template GetBufferByByte<ElementData>(l1Plan_.qData + l1RowStart * 32U),
+                               tla::MakeLayout<ElementData, TagZn>(qRows_, dqkPad_)),
+                          RtGm(qGm, tla::MakeLayout(tla::MakeShape(rows, dqkPad_),
+                                                    tla::MakeStride(static_cast<int64_t>(dataRowStride), tla::Int<1>{}),
+                                                    tla::MakeShape(rows, dqkPad_))));
+    }
+
+    __aicore__ inline void LoadQDirectScaleRows(AscendC::GlobalTensor<ElementScale> qScaleGm, uint32_t rows,
+                                                uint32_t scaleRowStride, uint32_t l1RowStart)
+    {
+        if (rows == 0U) {
+            return;
+        }
+        CopyGmToL1ScaleA{}(
+            RtL1(resource_.l1Buf.template GetBufferByByte<ElementScale>(l1Plan_.qScale +
+                                                                        FaMx::L1ScaleOffsetA(l1RowStart, 0U, kGroups_)),
+                 FaMx::MakeL1ScaleLayoutA(qRows_, kGroups_)),
+            RtGm(qScaleGm, tla::MakeLayout(tla::MakeShape(rows, tla::MakeShape(tla::Int<2>{}, kGroups_ / 2U)),
+                                           tla::MakeStride(static_cast<int64_t>(scaleRowStride),
+                                                           tla::MakeStride(tla::Int<1>{}, tla::Int<2>{})),
+                                           tla::MakeShape(rows, kGroups_))));
+    }
+
+    __aicore__ inline void LoadQDirectRows(AscendC::GlobalTensor<ElementData> qGm,
+                                           AscendC::GlobalTensor<ElementScale> qScaleGm, uint32_t rows,
+                                           uint32_t dataRowStride, uint32_t scaleRowStride, uint32_t l1RowStart)
+    {
+        LoadQDirectDataRows(qGm, rows, dataRowStride, l1RowStart);
+        LoadQDirectScaleRows(qScaleGm, rows, scaleRowStride, l1RowStart);
+    }
+
     // One KV tile. kGm / kScaleGm must already point at this tile.
     //
     // sFlag is the S UB hand-over: the AIC waits for the AIV to release the
@@ -168,6 +216,31 @@ class BlockQkMatmulMx {
         CopyGmToL1ScaleBCol{}(RtL1(resource_.l1Buf.template GetBufferByByte<ElementScale>(kScaleOffset),
                                    FaMx::MakeL1ScaleLayoutB(kGroups_, kvTile_)),
                               RtGm(kScaleGm, tla::MakeMxScaleLayout<ElementScale, TagCol, true>(kGroups_, kvTile_)));
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(static_cast<int32_t>(kStage));
+    }
+
+    // Direct-read K load with the production MTE1_MTE2 / MTE2_MTE1 event
+    // protocol preserved. kGm points at the first K token of this tile and
+    // kScaleGm at the first K scale row; kTokenStride is the token-row byte
+    // stride and kScaleTokenStride the scale-row byte stride.
+    __aicore__ inline void LoadKPipeDirect(AscendC::GlobalTensor<ElementData> kGm,
+                                           AscendC::GlobalTensor<ElementScale> kScaleGm, uint32_t kTokenStride,
+                                           uint32_t kScaleTokenStride, uint32_t kDataOffset, uint32_t kScaleOffset,
+                                           uint32_t kStage)
+    {
+        AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(static_cast<int32_t>(kStage));
+        CopyGmToL1ColNz{}(RtL1(resource_.l1Buf.template GetBufferByByte<ElementData>(kDataOffset),
+                               tla::MakeLayout<ElementData, TagNz>(dqkPad_, kvTile_)),
+                          RtGm(kGm, tla::MakeLayout(tla::MakeShape(dqkPad_, kvTile_),
+                                                    tla::MakeStride(tla::Int<1>{}, static_cast<int64_t>(kTokenStride)),
+                                                    tla::MakeShape(dqkPad_, kvTile_))));
+        CopyGmToL1ScaleBCol{}(
+            RtL1(resource_.l1Buf.template GetBufferByByte<ElementScale>(kScaleOffset),
+                 FaMx::MakeL1ScaleLayoutB(kGroups_, kvTile_)),
+            RtGm(kScaleGm, tla::MakeLayout(tla::MakeShape(tla::MakeShape(tla::Int<2>{}, kGroups_ / 2U), kvTile_),
+                                           tla::MakeStride(tla::MakeStride(tla::Int<1>{}, tla::Int<2>{}),
+                                                           static_cast<int64_t>(kScaleTokenStride)),
+                                           tla::MakeShape(kGroups_, kvTile_))));
         AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(static_cast<int32_t>(kStage));
     }
 

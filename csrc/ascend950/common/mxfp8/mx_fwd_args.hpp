@@ -125,6 +125,53 @@ struct MxFwdArgs {
     //    consecutive query heads of one KV head and packs their maxQSeqlen
     //    rows (hl * maxQSeqlen + token) into a single qTile. 1 disables ──
     uint32_t headFusion{1};
+
+    // ── direct-read operands (eager path only; canonical when directMode == 0) ──
+    // When directMode == 1 the host skips the canonicalisation copies and the
+    // kernel reads the caller's Q/K/V data and E8M0 scale tensors directly
+    // through the per-tensor strides below. The canonical padded geometry
+    // fields above still carry the kernel tile shape (dqkPad == dqk,
+    // dvPad == dv in direct mode), and maxKvSeqlen is a whole number of KV
+    // tiles. directMetaAddr is a CPU-built int64 [batch, 3] table
+    // (qTokOff, kTokOff, vScaleGroupOff); it is only read for packed TND and
+    // only when nonzero.
+    uint64_t directMetaAddr{0};
+    uint64_t pageTableAddr{0};
+    // 0 = canonical padded operands, 1 = direct caller-layout operands.
+    uint32_t directMode{0};
+    // Q layout kind: 0 dense BSND/BNSD, 1 packed TND, 2 fused heads (dense/TND).
+    uint32_t directQKind{0};
+    // K/V layout kind: 0 dense or packed TND, 1 paged.
+    uint32_t directKvKind{0};
+    uint32_t directPaged{0};
+    uint32_t directPageBlock{0};
+    uint32_t directPageTableCols{0};
+    // Q data strides, in bytes (element size 1).
+    uint32_t directQTokenStride{0};
+    uint32_t directQHeadStride{0};
+    uint32_t directQBatchStride{0};
+    // K/V data strides, in bytes. Paged K/V use token = token-in-page.
+    uint32_t directKTokenStride{0};
+    uint32_t directKHeadStride{0};
+    uint32_t directKBatchStride{0};
+    uint32_t directVTokenStride{0};
+    uint32_t directVHeadStride{0};
+    uint32_t directVBatchStride{0};
+    // Paged K/V outer physical-page strides, in bytes.
+    uint32_t directKPageStride{0};
+    uint32_t directVPageStride{0};
+    // Q scale strides, in bytes.
+    uint32_t directQScaleTokenStride{0};
+    uint32_t directQScaleHeadStride{0};
+    uint32_t directQScaleBatchStride{0};
+    // K scale strides, in bytes. Dense/paged token = row stride (kGroups).
+    uint32_t directKScaleTokenStride{0};
+    uint32_t directKScaleHeadStride{0};
+    uint32_t directKScaleBatchStride{0};
+    // V scale strides, in bytes. Pair = one [dv][2] group-pair plane.
+    uint32_t directVScalePairStride{0};
+    uint32_t directVScaleHeadStride{0};
+    uint32_t directVScaleBatchStride{0};
 };
 
 // Cross-frontend ABI guard: the host TU fills this struct and the ASC TU reads
@@ -176,7 +223,35 @@ static_assert(offsetof(MxFwdArgs, partialLseHeadStride) == 216, "cross-frontend 
 static_assert(offsetof(MxFwdArgs, kvTilesPerSplit) == 220, "cross-frontend launch ABI");
 static_assert(offsetof(MxFwdArgs, partialLayout) == 224, "cross-frontend launch ABI");
 static_assert(offsetof(MxFwdArgs, headFusion) == 228, "cross-frontend launch ABI");
-static_assert(sizeof(MxFwdArgs) == 232, "cross-frontend launch ABI");
+static_assert(offsetof(MxFwdArgs, directMetaAddr) == 232, "cross-frontend launch ABI");
+static_assert(offsetof(MxFwdArgs, pageTableAddr) == 240, "cross-frontend launch ABI");
+static_assert(offsetof(MxFwdArgs, directMode) == 248, "cross-frontend launch ABI");
+static_assert(offsetof(MxFwdArgs, directQKind) == 252, "cross-frontend launch ABI");
+static_assert(offsetof(MxFwdArgs, directKvKind) == 256, "cross-frontend launch ABI");
+static_assert(offsetof(MxFwdArgs, directPaged) == 260, "cross-frontend launch ABI");
+static_assert(offsetof(MxFwdArgs, directPageBlock) == 264, "cross-frontend launch ABI");
+static_assert(offsetof(MxFwdArgs, directPageTableCols) == 268, "cross-frontend launch ABI");
+static_assert(offsetof(MxFwdArgs, directQTokenStride) == 272, "cross-frontend launch ABI");
+static_assert(offsetof(MxFwdArgs, directQHeadStride) == 276, "cross-frontend launch ABI");
+static_assert(offsetof(MxFwdArgs, directQBatchStride) == 280, "cross-frontend launch ABI");
+static_assert(offsetof(MxFwdArgs, directKTokenStride) == 284, "cross-frontend launch ABI");
+static_assert(offsetof(MxFwdArgs, directKHeadStride) == 288, "cross-frontend launch ABI");
+static_assert(offsetof(MxFwdArgs, directKBatchStride) == 292, "cross-frontend launch ABI");
+static_assert(offsetof(MxFwdArgs, directVTokenStride) == 296, "cross-frontend launch ABI");
+static_assert(offsetof(MxFwdArgs, directVHeadStride) == 300, "cross-frontend launch ABI");
+static_assert(offsetof(MxFwdArgs, directVBatchStride) == 304, "cross-frontend launch ABI");
+static_assert(offsetof(MxFwdArgs, directKPageStride) == 308, "cross-frontend launch ABI");
+static_assert(offsetof(MxFwdArgs, directVPageStride) == 312, "cross-frontend launch ABI");
+static_assert(offsetof(MxFwdArgs, directQScaleTokenStride) == 316, "cross-frontend launch ABI");
+static_assert(offsetof(MxFwdArgs, directQScaleHeadStride) == 320, "cross-frontend launch ABI");
+static_assert(offsetof(MxFwdArgs, directQScaleBatchStride) == 324, "cross-frontend launch ABI");
+static_assert(offsetof(MxFwdArgs, directKScaleTokenStride) == 328, "cross-frontend launch ABI");
+static_assert(offsetof(MxFwdArgs, directKScaleHeadStride) == 332, "cross-frontend launch ABI");
+static_assert(offsetof(MxFwdArgs, directKScaleBatchStride) == 336, "cross-frontend launch ABI");
+static_assert(offsetof(MxFwdArgs, directVScalePairStride) == 340, "cross-frontend launch ABI");
+static_assert(offsetof(MxFwdArgs, directVScaleHeadStride) == 344, "cross-frontend launch ABI");
+static_assert(offsetof(MxFwdArgs, directVScaleBatchStride) == 348, "cross-frontend launch ABI");
+static_assert(sizeof(MxFwdArgs) == 352, "cross-frontend launch ABI");
 
 // Defined in the ASC translation unit (mx_fwd_kernel.cpp); the host TU must not
 // use ASC launch syntax. This entry ALWAYS instantiates the production kernel,
