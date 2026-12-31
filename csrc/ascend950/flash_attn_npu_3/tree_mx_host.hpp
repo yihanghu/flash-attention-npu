@@ -67,6 +67,7 @@ tree_mx_fwd_host(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, 
 {
     using namespace mx_host;
 
+    CheckMxInferenceOnly(q, k, v, mx_scale_q, mx_scale_k, mx_scale_v);
     const c10::OptionalDeviceGuard deviceGuard(device_of(q));
     const auto current = c10_npu::getCurrentNPUStream();
     const auto aclStream = current.stream(false);

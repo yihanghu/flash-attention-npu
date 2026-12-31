@@ -72,6 +72,23 @@ inline std::vector<at::Tensor> TreeForward950(
                 "native MXFP8 E8M0 block scales and tensorwise FP32 descales are mutually exclusive");
     TORCH_CHECK(!(any_mx_slot && mx_on_descale_slot),
                 "pass native MXFP8 block scales either on mx_scale_q/k/v or on the descale slots, not both");
+    if (mx_mode) {
+        // Keep the inference-only rejection ahead of the empty-query early
+        // return so raw tree_fwd cannot silently execute an MX call.
+        FaMxFwd::CheckMxInferenceOnly(q, "q");
+        FaMxFwd::CheckMxInferenceOnly(k, "k");
+        FaMxFwd::CheckMxInferenceOnly(v, "v");
+        for (const auto* scale : {&mx_scale_q_, &mx_scale_k_, &mx_scale_v_}) {
+            if (scale->has_value()) {
+                FaMxFwd::CheckMxInferenceOnly(**scale, "mx_scale");
+            }
+        }
+        for (const auto* scale : {&q_descale_, &k_descale_, &v_descale_}) {
+            if (scale->has_value() && is_e8m0(*scale)) {
+                FaMxFwd::CheckMxInferenceOnly(**scale, "descale scale");
+            }
+        }
+    }
     for (const auto& [scale, name] : {std::pair{&mx_scale_q_, "mx_scale_q"}, std::pair{&mx_scale_k_, "mx_scale_k"},
                                       std::pair{&mx_scale_v_, "mx_scale_v"}}) {
         if (!scale->has_value()) {

@@ -34,6 +34,7 @@
 #include "../../profiling/fa_profiled_command.hpp"
 #include "../attention_window.h"
 #include "../common/mxfp8/mx_fwd_args.hpp"
+#include "../common/mxfp8/mx_inference_only.hpp"
 #include "../common/mxfp8/mx_l1_plan.hpp"
 #include "../common/quant_mode.hpp"
 #include "combine_dispatch.hpp"
@@ -179,6 +180,7 @@ mx_fwd_host(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, const
 {
     using namespace mx_host;
 
+    CheckMxInferenceOnly(q, k, v, mx_scale_q, mx_scale_k, mx_scale_v);
     const c10::OptionalDeviceGuard deviceGuard(device_of(q));
     const auto current = c10_npu::getCurrentNPUStream();
     const auto aclStream = current.stream(false);

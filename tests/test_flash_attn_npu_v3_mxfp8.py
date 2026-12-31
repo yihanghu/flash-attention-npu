@@ -1440,6 +1440,29 @@ def test_requires_grad_rejected(device, grad_tensor):
             scales=BlockScales(q=tqs, k=tks, v=tvs),
             return_softmax_lse=True,
         )
+    # The raw pybind entry bypasses the Python adapter; the C++ MX host must
+    # reject autograd-tracked operands itself.
+    native = fa._to_native_mx_scales(
+        q.detach(),
+        k.detach(),
+        v.detach(),
+        layout=fa._LAYOUT_BSND,
+        page_table=None,
+        mx_scale_q=qs,
+        mx_scale_k=ks,
+        mx_scale_v=vs,
+    )
+    with pytest.raises(NotImplementedError, match="inference forward only"):
+        _raw_fwd(
+            device,
+            q,
+            k,
+            v,
+            seqused_k=torch.full((1,), 129, dtype=torch.int32, device=device),
+            mx_scale_q=native[0],
+            mx_scale_k=native[1],
+            mx_scale_v=native[2],
+        )
 
 
 def test_kvcache_mx_readonly_and_rotary_rejections(device):

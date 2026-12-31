@@ -789,6 +789,66 @@ def test_mx_tree_scale_and_requires_grad_validation(device):
     qg = q.clone().requires_grad_(True)
     with pytest.raises(NotImplementedError, match="inference forward only"):
         _internal_forward(qg, k, v, mx_scale_q=qs, mx_scale_k=ks, mx_scale_v=vs, **common)
+    # Raw pybind tree_fwd bypasses the Python adapter and must enforce the same
+    # inference-only contract in the C++ host.
+    import flash_attn_npu_3_950 as ext
+
+    native = fa._to_native_mx_scales(
+        q,
+        k,
+        v,
+        layout=fa._LAYOUT_TND,
+        page_table=None,
+        mx_scale_q=qs,
+        mx_scale_k=ks,
+        mx_scale_v=vs,
+        cu_seqlens_q=cu_q,
+    )
+    with pytest.raises(NotImplementedError, match="inference forward only"):
+        ext.tree_fwd(
+            q=qg,
+            k=k,
+            v=v,
+            k_new=None,
+            v_new=None,
+            q_v=None,
+            out=None,
+            cu_seqlens_q=cu_q,
+            cu_seqlens_k=None,
+            cu_seqlens_k_new=None,
+            seqused_q=None,
+            seqused_k=seqused,
+            max_seqlen_q=3,
+            max_seqlen_k=5,
+            page_table=None,
+            kv_batch_idx=None,
+            leftpad_k=None,
+            rotary_cos=None,
+            rotary_sin=None,
+            seqlens_rotary=None,
+            q_descale=None,
+            k_descale=None,
+            v_descale=None,
+            softmax_scale=None,
+            is_causal=False,
+            window_size_left=-1,
+            window_size_right=-1,
+            attention_chunk=0,
+            softcap=0.0,
+            is_rotary_interleaved=False,
+            scheduler_metadata=None,
+            num_splits=0,
+            pack_gqa=None,
+            sm_margin=0,
+            return_softmax_lse=True,
+            layout=fa._LAYOUT_TND,
+            attn_mask=mask,
+            attn_mask_packed_keep=None,
+            auto_kv_metadata=True,
+            mx_scale_q=native[0],
+            mx_scale_k=native[1],
+            mx_scale_v=native[2],
+        )
 
 
 def test_mx_tree_mask_and_layout_validation(device):

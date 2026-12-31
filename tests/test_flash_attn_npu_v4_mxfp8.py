@@ -2197,6 +2197,54 @@ def test_native_mx_rejects_requires_grad_inputs(device, grad_tensor):
             mx_scale_k=ks,
             mx_scale_v=vs,
         )
+    # The raw pybind entry bypasses the Python adapter; the C++ MX host must
+    # reject autograd-tracked operands itself.
+    import flash_attn_npu_4_950 as ext
+
+    native = fa._to_native_mx_scales(
+        q.detach(),
+        k.detach(),
+        v.detach(),
+        layout=fa._LAYOUT_BSND,
+        page_table=None,
+        mx_scale_q=qs,
+        mx_scale_k=ks,
+        mx_scale_v=vs,
+    )
+    with pytest.raises(NotImplementedError, match="inference forward only"):
+        ext.fwd(
+            q,
+            k,
+            v,
+            qv=None,
+            out=None,
+            cu_seqlens_q=None,
+            cu_seqlens_k=None,
+            seqused_q=None,
+            seqused_k=seqused,
+            max_seqlen_q=None,
+            max_seqlen_k=129,
+            min_seqlen_k=None,
+            page_table=None,
+            gather_kv_indices=None,
+            softmax_scale=None,
+            causal=False,
+            window_size_left=-1,
+            window_size_right=-1,
+            softcap=0.0,
+            num_splits=0,
+            pack_gqa=None,
+            learnable_sink=None,
+            return_lse=True,
+            scheduler_metadata=None,
+            layout=fa._LAYOUT_BSND,
+            q_descale=None,
+            k_descale=None,
+            v_descale=None,
+            mx_scale_q=native[0],
+            mx_scale_k=native[1],
+            mx_scale_v=native[2],
+        )
 
 
 @pytest.mark.parametrize("missing", ["q", "k", "v"])
