@@ -134,6 +134,69 @@ class BlockPvMatmulMx {
         AicSetCrossCore<PIPE_MTE1>(pFlag);
     }
 
+    // ── production pipelined variants ───────────────────────────────────
+    //
+    // Event conventions match BlockQkMatmulMx::LoadKPipe / ComputeQKPipe:
+    // V L1 stages own MTE1_MTE2 / MTE2_MTE1 event ids 2 and 3, while L0A /
+    // L0B / L0C are shared with QK through M_MTE1 ids 0/1 and FIX_M id 0.
+    __aicore__ inline void LoadVPipe(AscendC::GlobalTensor<ElementData> vGm,
+                                     AscendC::GlobalTensor<ElementScale> vScaleGm, uint32_t vDataOffset,
+                                     uint32_t vScaleOffset, uint32_t vStage)
+    {
+        AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(static_cast<int32_t>(2U + vStage));
+        CopyGmToL1RowZn{}(RtL1(resource_.l1Buf.template GetBufferByByte<ElementData>(vDataOffset),
+                               tla::MakeLayout<ElementData, TagZn>(kvTile_, dvPad_)),
+                          RtGm(vGm, tla::MakeLayout<ElementData, TagRow>(kvTile_, dvPad_)));
+        CopyGmToL1ScaleBRow{}(RtL1(resource_.l1Buf.template GetBufferByByte<ElementScale>(vScaleOffset),
+                                   FaMx::MakeL1ScaleLayoutB(kvGroups_, dvPad_)),
+                              RtGm(vScaleGm, tla::MakeMxScaleLayout<ElementScale, TagRow, true>(kvGroups_, dvPad_)));
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(static_cast<int32_t>(2U + vStage));
+    }
+
+    __aicore__ inline void ComputePVPipe(uint32_t vDataOffset, uint32_t vScaleOffset, uint32_t pStage,
+                                         uint32_t oTmpUbOffset, Catlass::Arch::FlagID pFlag,
+                                         Catlass::Arch::FlagID oFlag, uint32_t vStage)
+    {
+        AicWaitCrossCore<PIPE_MTE1>(pFlag);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(static_cast<int32_t>(2U + vStage));
+
+        AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(EVENT_ID0);
+        auto l0A = RtL0A(resource_.l0ABuf.template GetBufferByByte<ElementDataMx>(0U),
+                         tla::MakeLayout<ElementData, TagZn>(qRows_, kvTile_));
+        CopyL1ToL0A{}(l0A, L1PDataTensor(resource_, l1Plan_, qRows_, kvTile_, pStage),
+                      L1PScaleTensor(resource_, l1Plan_, qRows_, kvTile_, pStage));
+        AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(EVENT_ID0);
+
+        AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(EVENT_ID1);
+        auto l0B = RtL0B(resource_.l0BBuf.template GetBufferByByte<ElementDataMx>(0U),
+                         tla::MakeLayout<ElementData, TagNz>(kvTile_, dvPad_));
+        CopyL1ToL0BFromZn{}(l0B,
+                            RtL1(resource_.l1Buf.template GetBufferByByte<ElementData>(vDataOffset),
+                                 tla::MakeLayout<ElementData, TagZn>(kvTile_, dvPad_)),
+                            RtL1(resource_.l1Buf.template GetBufferByByte<ElementScale>(vScaleOffset),
+                                 FaMx::MakeL1ScaleLayoutB(kvGroups_, dvPad_)));
+        AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(EVENT_ID1);
+        AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(static_cast<int32_t>(2U + vStage));
+
+        AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(EVENT_ID1);
+        AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(EVENT_ID0);
+        auto l0C = RtL0C(resource_.l0CBuf.template GetBufferByByte<ElementAcc>(0U),
+                         tla::MakeLayoutL0C(qRows_, dvPad_));
+        Mmad{}(l0C, l0A, l0B, qRows_, dvPad_, kvTile_);
+        AscendC::SetFlag<AscendC::HardEvent::M_FIX>(EVENT_ID0);
+        AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(EVENT_ID0);
+        AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(EVENT_ID1);
+
+        AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(EVENT_ID0);
+        AicWaitCrossCore<PIPE_FIX>(oFlag);
+        CopyL0CToUbSplitM{}(RtUb(resource_.ubBuf.template GetBufferByByte<ElementAcc>(oTmpUbOffset),
+                                 tla::MakeLayout<ElementAcc, TagRow>(qRows_, dvPad_)),
+                            l0C);
+        AicSetCrossCore<PIPE_FIX>(oFlag);
+        AscendC::SetFlag<AscendC::HardEvent::FIX_M>(EVENT_ID0);
+    }
+
   private:
     Catlass::Arch::Resource<ArchTag>& resource_;
     fa950_mx_plan::L1Plan l1Plan_;

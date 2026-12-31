@@ -354,7 +354,7 @@ struct UbPlanStaged {
     uint32_t bcast;     // [chunkRows, max(kvStride, dvPad)] fp32
     uint32_t chunk;     // [chunkRows, max(kvStride, dvPad)] fp32
     uint32_t quantAbs;  // [2 * GROUP_SIZE] fp32
-    uint32_t quantMul;  // [2 * GROUP_SIZE] fp32
+    uint32_t quantMul;  // [4 * 2 * GROUP_SIZE] fp32 : E2B-expanded scale reciprocals for one fractal
     uint32_t quantQ;    // [2 * GROUP_SIZE] fp32
     uint32_t rowMax;    // [subRows] fp32
     uint32_t rowSum;    // [subRows] fp32
@@ -376,6 +376,7 @@ FA950_MX_PLAN_INLINE constexpr UbPlanStaged MakeUbPlanStaged(uint32_t subRows, u
     const uint32_t wideFloats = chunkRows * (kvStride > dvPad ? kvStride : dvPad);
     const uint32_t wideBytes = wideFloats * sizeof(float);
     const uint32_t quantBytes = 2U * GROUP_SIZE * sizeof(float);
+    const uint32_t quantMulBytes = 4U * 2U * GROUP_SIZE * sizeof(float);
 
     UbPlanStaged plan{};
     plan.sBytes = AlignUb(subRows * kvStride * sizeof(float));
@@ -391,7 +392,7 @@ FA950_MX_PLAN_INLINE constexpr UbPlanStaged MakeUbPlanStaged(uint32_t subRows, u
     plan.chunk = plan.bcast + AlignUb(wideBytes);
     plan.quantAbs = plan.chunk + AlignUb(wideBytes);
     plan.quantMul = plan.quantAbs + AlignUb(quantBytes);
-    plan.quantQ = plan.quantMul + AlignUb(quantBytes);
+    plan.quantQ = plan.quantMul + AlignUb(quantMulBytes);
     plan.rowMax = plan.quantQ + AlignUb(quantBytes);
     plan.rowSum = plan.rowMax + AlignUb(rowBytes);
     plan.alpha = plan.rowSum + AlignUb(rowBytes);
@@ -483,6 +484,7 @@ static_assert(UbFits(MakeUbPlan(64U, 256U, 80U, 8U, 16384U, 1024U)), "UB budget,
 // needs 320864 B there, over the 248 KiB per-sub-core budget, so D512 uses
 // qRows = 32 (subRows = 16) and 187488 B.
 
+constexpr uint32_t kProdQRowsD128 = 128U;
 constexpr uint32_t kProdQRows = 64U;
 constexpr uint32_t kProdQRowsD512 = 32U;
 constexpr uint32_t kProdKvTile = 128U;
@@ -495,6 +497,10 @@ static_assert(MakeL1Plan(kProdQRows, kProdKvTile, 64U, 64U, KV_L1_BUF_NUM, P_L1_
 static_assert(L1Fits(MakeL1Plan(kProdQRows, kProdKvTile, 128U, 128U, KV_L1_BUF_NUM, P_L1_BUF_NUM)), "L1, D=128");
 static_assert(MakeL1Plan(kProdQRows, kProdKvTile, 128U, 128U, KV_L1_BUF_NUM, P_L1_BUF_NUM).total == 102400U,
               "L1 budget table, D=128");
+static_assert(L1Fits(MakeL1Plan(kProdQRowsD128, kProdKvTile, 128U, 128U, KV_L1_BUF_NUM, P_L1_BUF_NUM)),
+              "L1, D=128 with qRows=128");
+static_assert(MakeL1Plan(kProdQRowsD128, kProdKvTile, 128U, 128U, KV_L1_BUF_NUM, P_L1_BUF_NUM).total == 135168U,
+              "L1 budget table, D=128 with qRows=128");
 static_assert(L1Fits(MakeL1Plan(kProdQRows, kProdKvTile, 192U, 192U, KV_L1_BUF_NUM, P_L1_BUF_NUM)), "L1, D=192");
 static_assert(MakeL1Plan(kProdQRows, kProdKvTile, 192U, 192U, KV_L1_BUF_NUM, P_L1_BUF_NUM).total == 141312U,
               "L1 budget table, D=192");
@@ -520,8 +526,10 @@ static_assert(MakeL1Plan(kProdQRowsD512, kProdKvTile, 256U, 256U, KV_L1_BUF_NUM,
               "L1 budget table, D=256 at qRows=32");
 
 // The P-scale halves must stay inside one P stage for every production tile.
+static_assert(PScaleHalvesFit(kProdQRowsD128, kProdKvTile, P_L1_BUF_NUM), "P-scale halves, qRows=128");
 static_assert(PScaleHalvesFit(kProdQRows, kProdKvTile, P_L1_BUF_NUM), "P-scale halves, qRows=64");
 static_assert(PScaleHalvesFit(kProdQRowsD512, kProdKvTile, P_L1_BUF_NUM), "P-scale halves, qRows=32");
+static_assert(2U * PScaleHalfBytes(kProdQRowsD128, kProdKvTile) == 512U, "P-scale half bytes, qRows=128 kvTile=128");
 static_assert(2U * PScaleHalfBytes(kProdQRows, kProdKvTile) == 256U, "P-scale half bytes, qRows=64 kvTile=128");
 static_assert(2U * PScaleHalfBytes(kProdQRowsD512, kProdKvTile) == 128U, "P-scale half bytes, qRows=32 kvTile=128");
 
@@ -530,49 +538,56 @@ static_assert(UbFits(MakeUbPlanStaged(kProdQRows / 2U, kProdKvTile, 64U, kProdCh
               "UB, D=64");
 static_assert(MakeUbPlanStaged(kProdQRows / 2U, kProdKvTile, 64U, kProdChunkRows, kProdRedTmpBytes, UB_S_BUF_STAGES,
                                UB_OTMP_BUF_STAGES, 0U)
-                      .total == 95584U,
+                      .total == 96352U,
               "UB budget table, D=64");
 static_assert(UbFits(MakeUbPlanStaged(kProdQRows / 2U, kProdKvTile, 128U, kProdChunkRows, kProdRedTmpBytes,
                                       UB_S_BUF_STAGES, UB_OTMP_BUF_STAGES, 0U)),
               "UB, D=128");
 static_assert(MakeUbPlanStaged(kProdQRows / 2U, kProdKvTile, 128U, kProdChunkRows, kProdRedTmpBytes, UB_S_BUF_STAGES,
                                UB_OTMP_BUF_STAGES, 0U)
-                      .total == 124256U,
+                      .total == 125024U,
               "UB budget table, D=128");
+static_assert(UbFits(MakeUbPlanStaged(kProdQRowsD128 / 2U, kProdKvTile, 128U, kProdChunkRows, kProdRedTmpBytes,
+                                      UB_S_BUF_STAGES, UB_OTMP_BUF_STAGES, 0U)),
+              "UB, D=128 with qRows=128");
+static_assert(MakeUbPlanStaged(kProdQRowsD128 / 2U, kProdKvTile, 128U, kProdChunkRows, kProdRedTmpBytes,
+                               UB_S_BUF_STAGES, UB_OTMP_BUF_STAGES, 0U)
+                      .total == 219744U,
+              "UB budget table, D=128 with qRows=128");
 static_assert(UbFits(MakeUbPlanStaged(kProdQRows / 2U, kProdKvTile, 192U, kProdChunkRows, kProdRedTmpBytes,
                                       UB_S_BUF_STAGES, UB_OTMP_BUF_STAGES, 0U)),
               "UB, D=192");
 static_assert(MakeUbPlanStaged(kProdQRows / 2U, kProdKvTile, 192U, kProdChunkRows, kProdRedTmpBytes, UB_S_BUF_STAGES,
                                UB_OTMP_BUF_STAGES, 0U)
-                      .total == 157024U,
+                      .total == 157792U,
               "UB budget table, D=192");
 static_assert(UbFits(MakeUbPlanStaged(kProdQRows / 2U, kProdKvTile, 256U, kProdChunkRows, kProdRedTmpBytes,
                                       UB_S_BUF_STAGES, UB_OTMP_BUF_STAGES, 0U)),
               "UB, D=256");
 static_assert(MakeUbPlanStaged(kProdQRows / 2U, kProdKvTile, 256U, kProdChunkRows, kProdRedTmpBytes, UB_S_BUF_STAGES,
                                UB_OTMP_BUF_STAGES, 0U)
-                      .total == 189792U,
+                      .total == 190560U,
               "UB budget table, D=256");
 static_assert(UbFits(MakeUbPlanStaged(kProdQRows / 2U, kProdKvTile, 80U, kProdChunkRows, kProdRedTmpBytes,
                                       UB_S_BUF_STAGES, UB_OTMP_BUF_STAGES, 0U)),
               "UB, Dv=80");
 static_assert(MakeUbPlanStaged(kProdQRows / 2U, kProdKvTile, 80U, kProdChunkRows, kProdRedTmpBytes, UB_S_BUF_STAGES,
                                UB_OTMP_BUF_STAGES, 0U)
-                      .total == 102752U,
+                      .total == 103520U,
               "UB budget table, Dv=80");
 static_assert(UbFits(MakeUbPlanStaged(kProdQRowsD512 / 2U, kProdKvTile, 512U, kProdChunkRows, kProdRedTmpBytes,
                                       UB_S_BUF_STAGES, UB_OTMP_BUF_STAGES, 0U)),
               "UB, D=512");
 static_assert(MakeUbPlanStaged(kProdQRowsD512 / 2U, kProdKvTile, 512U, kProdChunkRows, kProdRedTmpBytes,
                                UB_S_BUF_STAGES, UB_OTMP_BUF_STAGES, 0U)
-                      .total == 187488U,
+                      .total == 188256U,
               "UB budget table, D=512");
 static_assert(UbFits(MakeUbPlanStaged(kProdQRowsD512 / 2U, kProdKvTile, 256U, kProdChunkRows, kProdRedTmpBytes,
                                       UB_S_BUF_STAGES, UB_OTMP_BUF_STAGES, 0U)),
               "UB, D=256 at qRows=32");
 static_assert(MakeUbPlanStaged(kProdQRowsD512 / 2U, kProdKvTile, 256U, kProdChunkRows, kProdRedTmpBytes,
                                UB_S_BUF_STAGES, UB_OTMP_BUF_STAGES, 0U)
-                      .total == 113760U,
+                      .total == 114528U,
               "UB budget table, D=256 at qRows=32");
 
 // D = 512 cannot keep qRows = 64: the staged slice list needs 320864 B, over the

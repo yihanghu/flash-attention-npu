@@ -183,7 +183,9 @@ inline Geometry PickGeometry(int64_t dqk, int64_t dv)
                fa950_mx_plan::PScaleHalvesFit(qTile, g.kvTile, fa950_mx_plan::P_L1_BUF_NUM);
     };
 
-    if (!fitsAt(fa950_mx_plan::kProdQRows)) {
+    if (fitsAt(fa950_mx_plan::kProdQRowsD128)) {
+        g.qTile = fa950_mx_plan::kProdQRowsD128;
+    } else if (!fitsAt(fa950_mx_plan::kProdQRows)) {
         g.qTile = fa950_mx_plan::kProdQRowsD512;
     }
     TORCH_CHECK(fitsAt(g.qTile), "native MXFP8 geometry does not fit the Ascend950 L1 / UB / L0 budget: dqk=", dqk,

@@ -146,6 +146,75 @@ class BlockQkMatmulMx {
         AicSetCrossCore<PIPE_FIX>(sFlag);
     }
 
+    // ── production pipelined variants ───────────────────────────────────
+    //
+    // The production kernel double-buffers K/V in L1 and issues tile t+1's
+    // QK before tile t's PV. These variants replace the PIPE_ALL barriers of
+    // the gate-shaped path with targeted event pairs on the shared L0A / L0B
+    // / L0C buffers. The caller seeds the free events once before the task
+    // loop:
+    //   MTE1_MTE2  ids 0,1 (K stages) and 2,3 (V stages, see BlockPvMatmulMx)
+    //   M_MTE1     ids 0 (L0A), 1 (L0B)
+    //   FIX_M      id 0 (L0C)
+    // and drains them after the loop; each tile consumes and restores them.
+    __aicore__ inline void LoadKPipe(AscendC::GlobalTensor<ElementData> kGm,
+                                     AscendC::GlobalTensor<ElementScale> kScaleGm, uint32_t kDataOffset,
+                                     uint32_t kScaleOffset, uint32_t kStage)
+    {
+        AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(static_cast<int32_t>(kStage));
+        CopyGmToL1ColNz{}(RtL1(resource_.l1Buf.template GetBufferByByte<ElementData>(kDataOffset),
+                               tla::MakeLayout<ElementData, TagNz>(dqkPad_, kvTile_)),
+                          RtGm(kGm, tla::MakeLayout<ElementData, TagCol>(dqkPad_, kvTile_)));
+        CopyGmToL1ScaleBCol{}(RtL1(resource_.l1Buf.template GetBufferByByte<ElementScale>(kScaleOffset),
+                                   FaMx::MakeL1ScaleLayoutB(kGroups_, kvTile_)),
+                              RtGm(kScaleGm, tla::MakeMxScaleLayout<ElementScale, TagCol, true>(kGroups_, kvTile_)));
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(static_cast<int32_t>(kStage));
+    }
+
+    __aicore__ inline void ComputeQKPipe(uint32_t kDataOffset, uint32_t kScaleOffset, uint32_t sUbOffset,
+                                         Catlass::Arch::FlagID sFlag, uint32_t kStage)
+    {
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(static_cast<int32_t>(kStage));
+        AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(EVENT_ID0);
+        auto l0A = RtL0A(resource_.l0ABuf.template GetBufferByByte<ElementDataMx>(0U),
+                         tla::MakeLayout<ElementData, TagZn>(qRows_, dqkPad_));
+        CopyL1ToL0A{}(l0A,
+                      RtL1(resource_.l1Buf.template GetBufferByByte<ElementData>(l1Plan_.qData),
+                           tla::MakeLayout<ElementData, TagZn>(qRows_, dqkPad_)),
+                      RtL1(resource_.l1Buf.template GetBufferByByte<ElementScale>(l1Plan_.qScale),
+                           FaMx::MakeL1ScaleLayoutA(qRows_, kGroups_)));
+        AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(EVENT_ID0);
+
+        AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(EVENT_ID1);
+        auto l0B = RtL0B(resource_.l0BBuf.template GetBufferByByte<ElementDataMx>(0U),
+                         tla::MakeLayout<ElementData, TagNz>(dqkPad_, kvTile_));
+        CopyL1ToL0BFromNz{}(l0B,
+                            RtL1(resource_.l1Buf.template GetBufferByByte<ElementData>(kDataOffset),
+                                 tla::MakeLayout<ElementData, TagNz>(dqkPad_, kvTile_)),
+                            RtL1(resource_.l1Buf.template GetBufferByByte<ElementScale>(kScaleOffset),
+                                 FaMx::MakeL1ScaleLayoutB(kGroups_, kvTile_)));
+        AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(EVENT_ID1);
+        AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(static_cast<int32_t>(kStage));
+
+        AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(EVENT_ID1);
+        AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(EVENT_ID0);
+        auto l0C =
+            RtL0C(resource_.l0CBuf.template GetBufferByByte<ElementAcc>(0U), tla::MakeLayoutL0C(qRows_, kvTile_));
+        Mmad{}(l0C, l0A, l0B, qRows_, kvTile_, dqkPad_);
+        AscendC::SetFlag<AscendC::HardEvent::M_FIX>(EVENT_ID0);
+        AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(EVENT_ID0);
+        AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(EVENT_ID1);
+
+        AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(EVENT_ID0);
+        AicWaitCrossCore<PIPE_FIX>(sFlag);
+        CopyL0CToUbSplitM{}(RtUb(resource_.ubBuf.template GetBufferByByte<ElementAcc>(sUbOffset),
+                                 tla::MakeLayout<ElementAcc, TagRow>(qRows_, kvTile_)),
+                            l0C);
+        AicSetCrossCore<PIPE_FIX>(sFlag);
+        AscendC::SetFlag<AscendC::HardEvent::FIX_M>(EVENT_ID0);
+    }
+
   private:
     Catlass::Arch::Resource<ArchTag>& resource_;
     fa950_mx_plan::L1Plan l1Plan_;

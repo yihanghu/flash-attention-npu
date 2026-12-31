@@ -43,9 +43,12 @@
 // after every tile, which is what lets a task with zero KV tiles skip all flag
 // traffic entirely.
 //
-// Scheduling: tasks are (batch, head, qTile, split) and are dealt round-robin
-// over the blocks, so both halves of a block walk exactly the same task list in
-// the same order. Each task owns one Q tile and a contiguous KV tile range.
+// Scheduling: tasks are (batch, qTile, split, head), head fastest, and are dealt
+// round-robin over the blocks, so both halves of a block walk exactly the same
+// task list in the same order. Each task owns one Q tile and a contiguous KV
+// tile range. Head-fastest ordering spreads the triangular causal workload
+// across the blocks instead of pinning every task of one qTile index to the
+// same block.
 
 #include <cstdint>
 
@@ -121,6 +124,75 @@ static_assert(fa950_mx_plan::kProdChunkRows == FaMxBlock::BlockOnlineSoftmaxMxFw
               "host-budgeted chunk rows must equal the AIV block's chunk rows");
 static_assert(fa950_mx_plan::kProdRedTmpBytes == FaMx::kReduceTmpBytes,
               "host-budgeted reduction scratch must equal the quant block's reduction scratch");
+
+// Conservative tile visibility predicate, shared by the AIC and both AIVs so
+// every consumer skips exactly the same causal / sliding-window KV tiles. A tile
+// is executed iff at least one real Q row owned by the tile can see at least one
+// column of the tile. The union of the per-row keep ranges over consecutive rows
+// is contiguous, so checking the first row's lower bound and the last row's
+// upper bound is exact.
+__aicore__ inline bool MxTileHasVisible(const MxSoftmaxTask& task, uint32_t qRows, uint32_t kvTile, uint32_t t,
+                                        int32_t windowLeft, int32_t windowRight)
+{
+    if (task.qRowStart >= task.qLen || task.kvLen == 0U) {
+        return false;
+    }
+    uint32_t rLast = task.qRowStart + qRows;
+    if (rLast > task.qLen) {
+        rLast = task.qLen;
+    }
+    --rLast;
+    const int64_t kvLast = static_cast<int64_t>(task.kvLen) - 1;
+    const int64_t centerFirst =
+        static_cast<int64_t>(task.qRowStart) + static_cast<int64_t>(task.kvLen) - static_cast<int64_t>(task.qLen);
+    const int64_t centerLast =
+        static_cast<int64_t>(rLast) + static_cast<int64_t>(task.kvLen) - static_cast<int64_t>(task.qLen);
+    int64_t loMin = 0;
+    int64_t hiMax = kvLast;
+    if (windowLeft >= 0) {
+        loMin = centerFirst - static_cast<int64_t>(windowLeft);
+        if (loMin < 0) {
+            loMin = 0;
+        }
+    }
+    if (windowRight >= 0) {
+        hiMax = centerLast + static_cast<int64_t>(windowRight);
+        if (hiMax > kvLast) {
+            hiMax = kvLast;
+        }
+    }
+    if (loMin > hiMax) {
+        return false;
+    }
+    const int64_t tileFirst = static_cast<int64_t>(t) * static_cast<int64_t>(kvTile);
+    const int64_t tileLast = tileFirst + static_cast<int64_t>(kvTile) - 1;
+    return tileFirst <= hiMax && tileLast >= loMin;
+}
+
+// Task decomposition shared by the AIC and both AIVs. Ordering is
+// [batch][qTile][split][head] with head fastest, so consecutive tasks cover the
+// same Q tile / split for different heads and a round-robin core assignment
+// balances the causal triangle.
+struct MxTaskCoord {
+    uint32_t b;
+    uint32_t h;
+    uint32_t qTileIdx;
+    uint32_t split;
+};
+
+__aicore__ inline MxTaskCoord MxDecodeTask(uint32_t task, uint32_t qTilesPerBatch, uint32_t numHeads,
+                                           uint32_t numSplits)
+{
+    const uint32_t tasksPerQ = numHeads * numSplits;
+    const uint32_t tasksPerBatch = qTilesPerBatch * tasksPerQ;
+    const uint32_t b = task / tasksPerBatch;
+    uint32_t rem = task - b * tasksPerBatch;
+    const uint32_t qTileIdx = rem / tasksPerQ;
+    rem -= qTileIdx * tasksPerQ;
+    const uint32_t split = rem / numHeads;
+    const uint32_t h = rem - split * numHeads;
+    return MxTaskCoord{b, h, qTileIdx, split};
+}
 
 // ─── kernel body ────────────────────────────────────────────────────────────
 //
@@ -236,19 +308,33 @@ __aicore__ inline void MxFwdBody(const MxFwdArgs& a)
         AicSetCrossCore<PIPE_MTE1>(static_cast<Catlass::Arch::FlagID>(fa950_mx_plan::PFlagId(p)));
     }
 
+    // Seed the intra-AIC buffer-free events once for the whole launch. K / V
+    // L1 stages own MTE1_MTE2 ids 0..3, the shared L0A / L0B buffers own
+    // M_MTE1 ids 0 / 1 and the shared L0C buffer owns FIX_M id 0. Every tile
+    // consumes and restores them, so they are still all set at the task loop
+    // boundary and are drained right below it.
+    AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID0);
+    AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID1);
+    AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID2);
+    AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID3);
+    AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(EVENT_ID0);
+    AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(EVENT_ID1);
+    AscendC::SetFlag<AscendC::HardEvent::FIX_M>(EVENT_ID0);
+
     auto readbackUb = resource.ubBuf.template GetBufferByByte<uint8_t>(ubPlan.readback);
 
     for (uint32_t task = coreIdx; task < totalTasks; task += blockNum) {
-        const uint32_t bh = task / tasksPerBatchHead;
-        const uint32_t taskInBh = task - bh * tasksPerBatchHead;
-        const uint32_t qTileIdx = taskInBh / numSplits;
-        const uint32_t split = taskInBh - qTileIdx * numSplits;
-        const uint32_t b = bh / numHeads;
-        const uint32_t h = bh - b * numHeads;
+        const MxTaskCoord tc = MxDecodeTask(task, qTilesPerBatch, numHeads, numSplits);
+        const uint32_t b = tc.b;
+        const uint32_t h = tc.h;
+        const uint32_t qTileIdx = tc.qTileIdx;
+        const uint32_t split = tc.split;
+        const uint32_t bh = b * numHeads + h;
         const uint32_t hkv = h / gqaGroup;
 
         // Per-batch exact KV tile count; both halves of the block read the same
         // metadata, so they agree on the split intervals.
+        const uint32_t qLen = static_cast<uint32_t>(gSeqlenMeta.GetValue(b * 2U));
         const uint32_t kvLen = static_cast<uint32_t>(gSeqlenMeta.GetValue(b * 2U + 1U));
         const uint32_t kvTiles = (kvLen + kvTile - 1U) / kvTile;
         const uint32_t tileStart = static_cast<uint32_t>(static_cast<uint64_t>(kvTiles) * split / numSplits);
@@ -265,56 +351,134 @@ __aicore__ inline void MxFwdBody(const MxFwdArgs& a)
         qk.LoadQ(gQ, gQScale);
 
         const uint64_t kvPlaneBase = static_cast<uint64_t>(b) * numHeadsKv + hkv;
-        for (uint32_t t = tileStart; t < tileEnd; ++t) {
-            const uint32_t local = t - tileStart;
-            const uint32_t kvStage = local % fa950_mx_plan::KV_L1_BUF_NUM;
-            const uint32_t sStage = local % fa950_mx_plan::UB_S_BUF_STAGES;
-            const uint32_t oStage = local % fa950_mx_plan::UB_OTMP_BUF_STAGES;
-            const uint32_t pStage = local % fa950_mx_plan::P_L1_BUF_NUM;
+        // Locate the first visible KV tile for this task. Causal / window
+        // masking can leave a whole task empty; such a task does no flag or
+        // L1 traffic at all, exactly like the old per-tile skip loop.
+        uint32_t tCur = tileStart;
+        bool found = false;
+        while (tCur < tileEnd) {
+            MxSoftmaxTask probe{};
+            probe.qRowStart = qTileIdx * qRows;
+            probe.kvColStart = tCur * kvTile;
+            probe.qLen = qLen;
+            probe.kvLen = kvLen;
+            if (MxTileHasVisible(probe, qRows, kvTile, tCur, a.windowLeft, a.windowRight)) {
+                found = true;
+                break;
+            }
+            ++tCur;
+        }
 
-            const uint64_t kvRowBase = kvPlaneBase * kvSeqPad + static_cast<uint64_t>(t) * kvTile;
-            // Per-tile GM offsets are applied by pre-offsetting the GlobalTensor:
-            // tla::GetTile linearizes with HadamardU32(coord, shape), which is
-            // only valid for row-major flattening and would be wrong for the
-            // ColumnMajor K tensor.
-            gK.SetGlobalBuffer(reinterpret_cast<__gm__ ElementData*>(a.kAddr + kvRowBase * dqkPad));
-            gKScale.SetGlobalBuffer(reinterpret_cast<__gm__ ElementScale*>(a.kScaleAddr + kvRowBase * kScaleRowStride));
-            gV.SetGlobalBuffer(reinterpret_cast<__gm__ ElementData*>(a.vAddr + kvRowBase * dvPad));
-            gVScale.SetGlobalBuffer(reinterpret_cast<__gm__ ElementScale*>(
-                a.vScaleAddr + kvPlaneBase * vScalePlaneBytes + static_cast<uint64_t>(t) * vScaleTileBytes));
-
-            const uint32_t kDataOff = fa950_mx_plan::KDataOffset(l1Plan, kvStage);
-            const uint32_t kScaleOff = fa950_mx_plan::KScaleOffset(l1Plan, kvStage);
-            const uint32_t vDataOff = fa950_mx_plan::VDataOffset(l1Plan, kvStage);
-            const uint32_t vScaleOff = fa950_mx_plan::VScaleOffset(l1Plan, kvStage);
-            const auto sFlag = static_cast<Catlass::Arch::FlagID>(fa950_mx_plan::SFlagId(sStage));
-            const auto pFlag = static_cast<Catlass::Arch::FlagID>(fa950_mx_plan::PFlagId(pStage));
-            const auto oFlag = static_cast<Catlass::Arch::FlagID>(fa950_mx_plan::OFlagId(oStage));
-
-            qk.LoadK(gK, gKScale, kDataOff, kScaleOff);
-            qk.ComputeQK(kDataOff, kScaleOff, ubPlan.s + sStage * ubPlan.sBytes, sFlag);
-            pv.LoadV(gV, gVScale, vDataOff, vScaleOff);
-            pv.ComputePV(vDataOff, vScaleOff, pStage, ubPlan.oTmp + oStage * ubPlan.oTmpBytes, pFlag, oFlag);
-
-            if constexpr (kDumpPScale) {
-                // Debug-only: copy the L1P P-scale tile the PV just consumed into
-                // AIV sub-core 0's UB. It runs BEFORE the slot is released, which
-                // is why the PV block exposes ReleasePBuffer separately. Only
-                // sub-core 0 takes part, so the AIC uses the single-flag helpers.
-                const auto readbackFlag = static_cast<Catlass::Arch::FlagID>(fa950_mx_plan::kFlagIdDebugReadback);
-                AicWaitCrossCoreOne<PIPE_MTE1>(readbackFlag);
-                DataCopyParams readbackParams;
-                readbackParams.blockCount = 1U;
-                readbackParams.blockLen = readbackBytes / 32U;
-                readbackParams.srcStride = 0U;
-                readbackParams.dstStride = 0U;
-                DataCopyL1ToUB<uint8_t, 0U>(readbackUb, L1PScaleBytes(resource, l1Plan, pStage), readbackParams);
-                AicSetCrossCoreOne<PIPE_MTE1>(readbackFlag);
+        if (found) {
+            uint32_t exec = 0U;
+            // Prologue: load Q/K/V for the first tile and run its QK.
+            {
+                const uint32_t kvStage = exec % fa950_mx_plan::KV_L1_BUF_NUM;
+                const uint32_t sStage = exec % fa950_mx_plan::UB_S_BUF_STAGES;
+                const uint32_t pStage = exec % fa950_mx_plan::P_L1_BUF_NUM;
+                const uint64_t kvRowBase = kvPlaneBase * kvSeqPad + static_cast<uint64_t>(tCur) * kvTile;
+                gK.SetGlobalBuffer(reinterpret_cast<__gm__ ElementData*>(a.kAddr + kvRowBase * dqkPad));
+                gKScale.SetGlobalBuffer(
+                    reinterpret_cast<__gm__ ElementScale*>(a.kScaleAddr + kvRowBase * kScaleRowStride));
+                gV.SetGlobalBuffer(reinterpret_cast<__gm__ ElementData*>(a.vAddr + kvRowBase * dvPad));
+                gVScale.SetGlobalBuffer(reinterpret_cast<__gm__ ElementScale*>(
+                    a.vScaleAddr + kvPlaneBase * vScalePlaneBytes + static_cast<uint64_t>(tCur) * vScaleTileBytes));
+                const uint32_t kDataOff = fa950_mx_plan::KDataOffset(l1Plan, kvStage);
+                const uint32_t kScaleOff = fa950_mx_plan::KScaleOffset(l1Plan, kvStage);
+                const uint32_t vDataOff = fa950_mx_plan::VDataOffset(l1Plan, kvStage);
+                const uint32_t vScaleOff = fa950_mx_plan::VScaleOffset(l1Plan, kvStage);
+                const auto sFlag = static_cast<Catlass::Arch::FlagID>(fa950_mx_plan::SFlagId(sStage));
+                qk.LoadKPipe(gK, gKScale, kDataOff, kScaleOff, kvStage);
+                pv.LoadVPipe(gV, gVScale, vDataOff, vScaleOff, kvStage);
+                qk.ComputeQKPipe(kDataOff, kScaleOff, ubPlan.s + sStage * ubPlan.sBytes, sFlag, kvStage);
             }
 
-            pv.ReleasePBuffer(pFlag);
+            // Steady state: produce tile t+1's S (its K/V load and QK) while
+            // the AIV consumes tile t's S, then run tile t's PV. This keeps
+            // the AIC one tile ahead of the AIV without adding a second P/O
+            // stage that the flag budget cannot address.
+            while (true) {
+                uint32_t tNext = tCur + 1U;
+                bool hasNext = false;
+                while (tNext < tileEnd) {
+                    MxSoftmaxTask probe{};
+                    probe.qRowStart = qTileIdx * qRows;
+                    probe.kvColStart = tNext * kvTile;
+                    probe.qLen = qLen;
+                    probe.kvLen = kvLen;
+                    if (MxTileHasVisible(probe, qRows, kvTile, tNext, a.windowLeft, a.windowRight)) {
+                        hasNext = true;
+                        break;
+                    }
+                    ++tNext;
+                }
+
+                if (hasNext) {
+                    const uint32_t nextExec = exec + 1U;
+                    const uint32_t nextKvStage = nextExec % fa950_mx_plan::KV_L1_BUF_NUM;
+                    const uint32_t nextSStage = nextExec % fa950_mx_plan::UB_S_BUF_STAGES;
+                    const uint64_t kvRowBase = kvPlaneBase * kvSeqPad + static_cast<uint64_t>(tNext) * kvTile;
+                    gK.SetGlobalBuffer(reinterpret_cast<__gm__ ElementData*>(a.kAddr + kvRowBase * dqkPad));
+                    gKScale.SetGlobalBuffer(
+                        reinterpret_cast<__gm__ ElementScale*>(a.kScaleAddr + kvRowBase * kScaleRowStride));
+                    gV.SetGlobalBuffer(reinterpret_cast<__gm__ ElementData*>(a.vAddr + kvRowBase * dvPad));
+                    gVScale.SetGlobalBuffer(reinterpret_cast<__gm__ ElementScale*>(
+                        a.vScaleAddr + kvPlaneBase * vScalePlaneBytes +
+                        static_cast<uint64_t>(tNext) * vScaleTileBytes));
+                    const uint32_t kDataOff = fa950_mx_plan::KDataOffset(l1Plan, nextKvStage);
+                    const uint32_t kScaleOff = fa950_mx_plan::KScaleOffset(l1Plan, nextKvStage);
+                    const uint32_t vDataOff = fa950_mx_plan::VDataOffset(l1Plan, nextKvStage);
+                    const uint32_t vScaleOff = fa950_mx_plan::VScaleOffset(l1Plan, nextKvStage);
+                    const auto sFlag = static_cast<Catlass::Arch::FlagID>(fa950_mx_plan::SFlagId(nextSStage));
+                    qk.LoadKPipe(gK, gKScale, kDataOff, kScaleOff, nextKvStage);
+                    pv.LoadVPipe(gV, gVScale, vDataOff, vScaleOff, nextKvStage);
+                    qk.ComputeQKPipe(kDataOff, kScaleOff, ubPlan.s + nextSStage * ubPlan.sBytes, sFlag,
+                                     nextKvStage);
+                }
+
+                const uint32_t kvStage = exec % fa950_mx_plan::KV_L1_BUF_NUM;
+                const uint32_t oStage = exec % fa950_mx_plan::UB_OTMP_BUF_STAGES;
+                const uint32_t pStage = exec % fa950_mx_plan::P_L1_BUF_NUM;
+                const uint32_t vDataOff = fa950_mx_plan::VDataOffset(l1Plan, kvStage);
+                const uint32_t vScaleOff = fa950_mx_plan::VScaleOffset(l1Plan, kvStage);
+                const auto pFlag = static_cast<Catlass::Arch::FlagID>(fa950_mx_plan::PFlagId(pStage));
+                const auto oFlag = static_cast<Catlass::Arch::FlagID>(fa950_mx_plan::OFlagId(oStage));
+                pv.ComputePVPipe(vDataOff, vScaleOff, pStage, ubPlan.oTmp + oStage * ubPlan.oTmpBytes, pFlag, oFlag,
+                                 kvStage);
+
+                if constexpr (kDumpPScale) {
+                    // Debug-only: copy the L1P P-scale tile the PV just consumed into
+                    // AIV sub-core 0's UB. It runs BEFORE the slot is released, which
+                    // is why the PV block exposes ReleasePBuffer separately. Only
+                    // sub-core 0 takes part, so the AIC uses the single-flag helpers.
+                    const auto readbackFlag = static_cast<Catlass::Arch::FlagID>(fa950_mx_plan::kFlagIdDebugReadback);
+                    AicWaitCrossCoreOne<PIPE_MTE1>(readbackFlag);
+                    DataCopyParams readbackParams;
+                    readbackParams.blockCount = 1U;
+                    readbackParams.blockLen = readbackBytes / 32U;
+                    readbackParams.srcStride = 0U;
+                    readbackParams.dstStride = 0U;
+                    DataCopyL1ToUB<uint8_t, 0U>(readbackUb, L1PScaleBytes(resource, l1Plan, pStage), readbackParams);
+                    AicSetCrossCoreOne<PIPE_MTE1>(readbackFlag);
+                }
+
+                pv.ReleasePBuffer(pFlag);
+                ++exec;
+                if (!hasNext) {
+                    break;
+                }
+                tCur = tNext;
+            }
         }
     }
+
+    AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID1);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID2);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID3);
+    AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(EVENT_ID1);
+    AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(EVENT_ID0);
 #endif
 
 #ifdef __DAV_VEC__
@@ -373,12 +537,12 @@ __aicore__ inline void MxFwdBody(const MxFwdArgs& a)
     auto readbackUb = resource.ubBuf.template GetBufferByByte<uint8_t>(ubPlan.readback);
 
     for (uint32_t task = coreIdx; task < totalTasks; task += blockNum) {
-        const uint32_t bh = task / tasksPerBatchHead;
-        const uint32_t taskInBh = task - bh * tasksPerBatchHead;
-        const uint32_t qTileIdx = taskInBh / numSplits;
-        const uint32_t split = taskInBh - qTileIdx * numSplits;
-        const uint32_t b = bh / numHeads;
-        const uint32_t h = bh - b * numHeads;
+        const MxTaskCoord tc = MxDecodeTask(task, qTilesPerBatch, numHeads, numSplits);
+        const uint32_t b = tc.b;
+        const uint32_t h = tc.h;
+        const uint32_t qTileIdx = tc.qTileIdx;
+        const uint32_t split = tc.split;
+        const uint32_t bh = b * numHeads + h;
 
         // Per-batch metadata, read once per task. Both halves of the block read
         // the same buffer, so they always agree on the task geometry.
@@ -394,19 +558,22 @@ __aicore__ inline void MxFwdBody(const MxFwdArgs& a)
 
         // Only the online state is reset; the flags are left exactly as the
         // previous task's last tile left them.
-        softmax.ResetState();
+        softmax.ResetState(qRowStart, qLen);
 
+        uint32_t exec = 0U;
         for (uint32_t t = tileStart; t < tileEnd; ++t) {
-            const uint32_t local = t - tileStart;
-            const uint32_t sStage = local % fa950_mx_plan::UB_S_BUF_STAGES;
-            const uint32_t oStage = local % fa950_mx_plan::UB_OTMP_BUF_STAGES;
-            const uint32_t pStage = local % fa950_mx_plan::P_L1_BUF_NUM;
-
             MxSoftmaxTask softmaxTask{};
             softmaxTask.qRowStart = qRowStart;
             softmaxTask.kvColStart = t * kvTile;
             softmaxTask.qLen = qLen;
             softmaxTask.kvLen = kvLen;
+            if (!MxTileHasVisible(softmaxTask, qRows, kvTile, t, a.windowLeft, a.windowRight)) {
+                continue;
+            }
+            const uint32_t local = t - tileStart;
+            const uint32_t sStage = exec % fa950_mx_plan::UB_S_BUF_STAGES;
+            const uint32_t oStage = exec % fa950_mx_plan::UB_OTMP_BUF_STAGES;
+            const uint32_t pStage = exec % fa950_mx_plan::P_L1_BUF_NUM;
             softmax(softmaxTask, sStage, pStage, oStage);
 
             if constexpr (kDumpPScale) {
@@ -418,6 +585,7 @@ __aicore__ inline void MxFwdBody(const MxFwdArgs& a)
                     AivSetCrossCore<PIPE_MTE3>(readbackFlag);
                 }
             }
+            ++exec;
         }
 
         // Rows this sub-core owns inside this Q tile.
@@ -477,6 +645,7 @@ __aicore__ inline void MxFwdBody(const MxFwdArgs& a)
             softmax.StoreBf16(target, gOut, gLse);
         }
     }
+    softmax.FinalizeFlags();
 #endif
 }
 
