@@ -1,6 +1,6 @@
 # Copyright (c) 2026, Minghua Shen.
 
-"""Shared FP8/MXFP8 scale containers and (not yet wired) scale contracts.
+"""Shared FP8/MXFP8 scale containers and scale contracts.
 
 This module is the single source of truth for ``BlockScales`` and
 ``TensorwiseScales``.  FA3 and FA4 re-export these exact objects from their
@@ -14,10 +14,8 @@ package or any ``*_950`` native extension, so it stays importable on a
 CPU-only host for contract tests.
 
 The validation, canonicalization, layout and padding helpers below define the
-contract that M2/M3 will wire into the native MXFP8 entry points.  **They are
-deliberately not called from any existing FA3/FA4 code path yet**: MXFP8 still
-runs through the existing FA4 DSL route, and tensorwise FP8 still runs through
-the existing descale route.  Keep them side-effect free until they are wired.
+public scale contract consumed by the native MXFP8 entry points and the FA4
+DSL Flex route.  Keep them side-effect free and independent of runtime state.
 """
 
 from typing import NamedTuple, Optional
@@ -174,8 +172,8 @@ def require_inference_only(*tensors):
     """Reject autograd-tracked operands: MXFP8 is forward inference only.
 
     MXFP8 has no backward kernel, so a tensor with ``requires_grad=True``
-    raises ``NotImplementedError`` on both the native and the DSL route. This
-    helper states the contract; it is not wired into any entry point yet.
+    raises ``NotImplementedError`` on both the native and the DSL route. The
+    Python adapters and the native C++ MX hosts enforce this contract.
     """
     if any(t is not None and t.requires_grad for t in tensors):
         raise NotImplementedError(
@@ -287,7 +285,6 @@ def validate_block_scales(scales, q, k, v, *, layout="BSND", check_head_dims=Tru
     generalizes the FA4 DSL ``head_dim == 128`` contract to any head dimension
     that ``require_supported_head_dims`` accepts; for ``D == 128`` the expected
     shapes are exactly the DSL ones (``(2, 2)`` replaces the head dimension).
-    Nothing calls this yet.
     """
     require_fp8_qkv(q, k, v)
     require_mx_scale_tensors(scales, device=q.device)

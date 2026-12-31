@@ -985,6 +985,89 @@ def flash_attn_combine(out_partial, lse_partial, out=None, out_dtype=None,
   参数校验后，直接返回形状正确的 `out`（请求 LSE 时还包括 LSE），不启动
   combine kernel。
 
+## 原生 MXFP8 前向（Ascend 950）
+
+Ascend 950 在 FA3（`flash_attn_npu_3`）与 FA4（`flash_attn_npu_4`）中提供
+原生 C++ MXFP8 前向路径（E4M3FN Q/K/V + E8M0 group-32 块 scale）。该路径仅
+支持推理前向，不实现 MXFP8 反向。
+
+### 入口与 scale 路由
+
+- FA3 950：在 `flash_attn_func`、`flash_attn_varlen_func` 或
+  `flash_attn_with_kvcache` 上传入
+  `scales=BlockScales(q=..., k=..., v=...)`。也接受放在
+  `q_descale`/`k_descale`/`v_descale` 上的 E8M0 块 scale，并统一到原生 MX
+  路径。v3 的 `scales=` 不接受 `scales=TensorwiseScales`；tensorwise FP8 请
+  直接传 FP32 的 `q_descale`/`k_descale`/`v_descale`。
+- FA4 950：在 `flash_attn_func` 或 `flash_attn_varlen_func`（含通过
+  `page_table` 使用 paged KV）上传入 `mx_scale_q=`、`mx_scale_k=`、
+  `mx_scale_v=`。`scales=BlockScales` 继续路由到 FA4 DSL Flex MXFP8 路径；
+  `scales=TensorwiseScales` 路由到原生 tensorwise FP8。`mx_scale_*` 与
+  `scales=` 及 Flex 回调（`score_mod`、`mask_mod`、block-sparse、辅助
+  tensor/scalar）互斥。FA4 950 没有公开的 `flash_attn_with_kvcache`。
+- FA3 自定义 mask tree（`fa3_custom_mask`）同样通过 v3 入口支持原生 MXFP8。
+
+### scale 契约
+
+- Q/K/V 必须均为 `torch.float8_e4m3fn`；scale 必须为 `uint8` 或
+  `float8_e8m0fnu`。E8M0 字节 `e` 表示 `2 ** (e - 127)`，127 表示 1.0，255
+  非法。每 32 个元素一个 scale；Q/K 沿 head 维量化，V 沿 key 维量化。相邻
+  两个 group scale 打包在最后一维长度 2 的轴上（`G = ceil(Dqk / 64)`，
+  `P = ceil(Sk / 64)`）。
+- 公开布局：
+  - BSND：q `[B, Sq, Hq, G, 2]`，k `[B, Sk, Hkv, G, 2]`，
+    v `[B, P, Hkv, Dv, 2]`
+  - BNSD：q `[B, Hq, Sq, G, 2]`，k `[B, Hkv, Sk, G, 2]`，
+    v `[B, Hkv, P, Dv, 2]`
+  - TND：q `[Tq, Hq, G, 2]`，k `[Tk, Hkv, G, 2]`，
+    v `[capacity, Hkv, Dv, 2]`
+- paged KV 的 scale 缓存使用逻辑序列布局（始终为 BSND），与 `page_table`
+  无关：数据由 host gather，scale 不做 gather。paged + BNSD 与 BF16 950
+  一样被拒绝。
+- 支持与 BF16 前向一致的任意 head_dim 范围：q/k 与 v 在 `[1, 256]`（q/k
+  相等，v 可不等），以及精确的 D512 profile；非 64 对齐的 head_dim 会补零，
+  E8M0 padding 槽填 1.0。FA3 自定义 mask tree 与 BF16 tree 一样拒绝 D512。
+- `BlockScales` 为类型兼容允许 `v=None`，但 MX 运行时校验仍要求 q/k/v
+  三个 scale 全部提供。
+
+### 功能覆盖与语义
+
+- 覆盖稠密 BSND/BNSD 与打包 TND 布局、varlen、稠密/分页 KV 缓存
+  （page_size 128/256/512/1024）、BBND/BNBD 与 stride-0 页等非连续视图、
+  GQA/MQA、causal/sliding-window/softcap、FlashDecode（`num_splits` 与自动
+  split）、scheduler metadata（`get_scheduler_metadata(..., quant_mode=2)`）、
+  `torch.compile` 与 graph capture。paged KV 为只读缓存；FA3 950 的
+  append-KV / rotary / attention-chunk 输入与 BF16 950 一样保持拒绝。
+- 输出为 BF16；请求 LSE 时 LSE 为 FP32。
+- 原生 MX、BF16、FP16、FP8 与 DSL MXFP8 共用同一校验契约。任意 q/k/v 或
+  scale 传入 `requires_grad=True` 时，所有公开入口以及裸 C++ `fwd` /
+  `tree_fwd` 绑定都会抛出 `NotImplementedError`，不存在静默回退或部分执行。
+- 当查询行没有任何可见 key（全 mask 行、空 KV、causal/window 无可见列）时，
+  原生 MX 返回 out = 0、LSE = `+inf`，与 BF16 FA4 950 及 tensorwise FP8
+  一致。该行为与 BF16/FP16 自定义 mask（输出 mean(V)）及 DSL Flex MXFP8
+  （LSE 为 `-inf`）不同；详见设计文档 §10.7。
+
+### 已知限制
+
+- 仅支持 MXFP8 前向：不实现 MXFP8 反向、去量化/STE 回退或 Flex MXFP8 反向。
+- tensorwise FP8 自定义 mask 仍保持拒绝；原生 MX 自定义 mask 支持 TND 查询
+  加稠密/分页 KV、int8 块 mask 或 uint8 packed keep bits、`[1, 256]`
+  head_dim（拒绝 D512），且 `num_splits > 1` 仅支持 paged+TND。
+- FA3 `fa3_custom_mask` 已标记 deprecated；mask 覆盖规则与 graph replay 行为
+  不变。
+- 核内自调度：MX kernel 使用每 batch 的 `seqlenMeta` 自调度。scheduler
+  metadata 参与 provenance/校验/capture/auto-FD 策略对齐，但其调度字段不被
+  MX kernel 消费（设计文档 §10.9 技术债）。
+- 原生 MX kernel 在 Ascend 950 上显著慢于原生 BF16；基准数据和性能豁免见
+  交付证据中的 M4 性能报告（`PERF_REPORT.md`）。
+
+### 与 DSL Flex MXFP8 路径的关系
+
+FA4 `scales=BlockScales` 与 Flex 回调继续使用 DSL Flex MXFP8 路径
+（`flash_attn_npu_4/catlass_dsl`），当前仅支持 head_dim=128 的稠密 BSND/TND，
+不支持 paged KV。原生 C++ MX 覆盖更完整的 BF16 对齐功能集与任意 head_dim，
+而 D=128 prefill 下 DSL 路径更快。
+
 ## 特性
 
 #### flash_attn_with_kvcache

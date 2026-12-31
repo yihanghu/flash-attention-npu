@@ -1054,6 +1054,102 @@ Ascend 950, as does v4. The public interfaces also have these constraints:
   the preceding shape and argument validation, then returns a shape-correct
   `out` tensor (and LSE when requested) without launching the combine kernel.
 
+## Native MXFP8 Forward (Ascend 950)
+
+Ascend 950 provides a native C++ MXFP8 forward path (E4M3FN Q/K/V with E8M0
+group-32 block scales) in both FA3 (`flash_attn_npu_3`) and FA4
+(`flash_attn_npu_4`). It is forward inference only; MXFP8 backward is not
+implemented.
+
+### Entry points and scale routing
+
+- FA3 950: pass `scales=BlockScales(q=..., k=..., v=...)` to
+  `flash_attn_func`, `flash_attn_varlen_func`, or `flash_attn_with_kvcache`.
+  E8M0 block scales on `q_descale`/`k_descale`/`v_descale` are also accepted
+  and normalized to the native MX path. `scales=TensorwiseScales` is rejected
+  on the v3 `scales=` argument; pass FP32 `q_descale`/`k_descale`/`v_descale`
+  directly for tensorwise FP8.
+- FA4 950: pass `mx_scale_q=`, `mx_scale_k=`, `mx_scale_v=` to
+  `flash_attn_func` or `flash_attn_varlen_func` (including paged KV through
+  `page_table`). `scales=BlockScales` continues to route to the FA4 DSL Flex
+  MXFP8 path; `scales=TensorwiseScales` routes to native tensorwise FP8.
+  `mx_scale_*` is mutually exclusive with `scales=` and Flex callbacks
+  (`score_mod`, `mask_mod`, block-sparse, auxiliary tensors/scalars). FA4 950
+  has no public `flash_attn_with_kvcache`.
+- FA3 custom mask tree (`fa3_custom_mask`) also supports native MXFP8 through
+  the v3 entry points.
+
+### Scale contract
+
+- Q/K/V must all be `torch.float8_e4m3fn`; scales must be `uint8` or
+  `float8_e8m0fnu`. Each E8M0 byte `e` denotes `2 ** (e - 127)` with 127 = 1.0
+  and 255 invalid. One scale covers 32 elements; Q/K are scaled along the head
+  dimension and V along the key dimension. Two adjacent group scales are
+  packed into the trailing size-2 axis (`G = ceil(Dqk / 64)`,
+  `P = ceil(Sk / 64)`).
+- Public layouts:
+  - BSND: q `[B, Sq, Hq, G, 2]`, k `[B, Sk, Hkv, G, 2]`,
+    v `[B, P, Hkv, Dv, 2]`
+  - BNSD: q `[B, Hq, Sq, G, 2]`, k `[B, Hkv, Sk, G, 2]`,
+    v `[B, Hkv, P, Dv, 2]`
+  - TND: q `[Tq, Hq, G, 2]`, k `[Tk, Hkv, G, 2]`,
+    v `[capacity, Hkv, Dv, 2]`
+- Paged KV scale caches use the logical sequence layout (always BSND),
+  independent of `page_table`: the data is gathered by the host while the
+  scales are not gathered. Paged + BNSD is rejected, matching BF16 950.
+- Arbitrary head dimensions are supported over the same forward range as BF16:
+  q/k and v in `[1, 256]` (q/k equal, v may differ) plus the exact D512
+  profile; non-64-aligned head dimensions are padded and E8M0 padding slots are
+  filled with 1.0. The FA3 custom-mask tree rejects D512, matching BF16 tree.
+- `BlockScales` declares `v=None` for type compatibility, but MX runtime
+  validation requires all three q/k/v scale tensors.
+
+### Functional coverage and semantics
+
+- Covers dense BSND/BNSD and packed TND layouts, varlen, dense/paged KV caches
+  (page sizes 128/256/512/1024), non-contiguous views such as BBND/BNBD and
+  stride-0 pages, GQA/MQA, causal/sliding-window/softcap, FlashDecode
+  (`num_splits` and auto splits), scheduler metadata
+  (`get_scheduler_metadata(..., quant_mode=2)`), `torch.compile`, and graph
+  capture. Paged KV is read-only; FA3 950 append-KV / rotary / attention-chunk
+  inputs remain rejected as in BF16 950.
+- Output is BF16; LSE (when requested) is FP32.
+- Native MX, BF16, FP16, FP8 and DSL MXFP8 share the same validation contract.
+  Passing `requires_grad=True` on any q/k/v or scale raises
+  `NotImplementedError` on every public entry point and on the raw C++ `fwd` /
+  `tree_fwd` bindings; there is no silent fallback or partial execution.
+- For a query row with no visible key (all-masked row, empty KV, causal/window
+  row with no visible column), native MX returns out = 0 and LSE = `+inf`,
+  matching BF16 FA4 950 and tensorwise FP8. This differs from BF16/FP16
+  custom-mask behavior (mean(V) output) and from DSL Flex MXFP8 (`-inf` LSE);
+  see design doc §10.7.
+
+### Known limitations
+
+- MXFP8 forward only: no MXFP8 backward, dequantization/STE fallback, or Flex
+  MXFP8 backward.
+- Tensorwise FP8 custom mask remains rejected; native MX custom mask supports
+  TND queries with dense/paged KV, int8 blocked mask or uint8 packed keep bits,
+  `[1, 256]` head dims (D512 rejected), and `num_splits > 1` only for
+  paged+TND.
+- FA3 `fa3_custom_mask` is deprecated; mask coverage rules and graph replay
+  behavior are unchanged.
+- Kernel self-scheduling: the MX kernel uses per-batch `seqlenMeta`
+  self-scheduling. Scheduler metadata participates in
+  provenance/validation/capture/auto-FD policy alignment, but its scheduling
+  fields are not consumed by the MX kernel (design doc §10.9 technical debt).
+- The native MX kernel is substantially slower than native BF16 on Ascend 950;
+  see the M4 performance report (`PERF_REPORT.md` in the delivery evidence)
+  for benchmark data and the performance waiver.
+
+### Relationship to the DSL Flex MXFP8 path
+
+FA4 `scales=BlockScales` and Flex callbacks continue to use the DSL Flex MXFP8
+path (`flash_attn_npu_4/catlass_dsl`), which currently supports head_dim=128
+dense BSND/TND only and has no paged KV. Native C++ MX supports the broader
+BF16-aligned feature set and arbitrary head dimensions, while the DSL path is
+faster for D=128 prefill.
+
 ## Features
 
 #### flash_attn_with_kvcache

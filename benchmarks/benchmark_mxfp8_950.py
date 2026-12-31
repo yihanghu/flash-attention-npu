@@ -42,7 +42,6 @@ import argparse
 import csv
 import gc
 import json
-import math
 import os
 import platform
 import re
@@ -50,7 +49,7 @@ import statistics
 import subprocess
 import sys
 import time
-from dataclasses import dataclass, asdict, field
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import torch
@@ -312,7 +311,9 @@ def _qk_scale_tensor(shape_prefix, H, D, device):
 
 def _v_scale_tensor(shape_prefix, Sk_capacity, Hkv, D, device):
     groups = (Sk_capacity + 63) // 64
-    return torch.full((*shape_prefix, groups, Hkv, D, 2), MX_SCALE_ONE, dtype=torch.uint8, device=device)
+    return torch.full(
+        (*shape_prefix, groups, Hkv, D, 2), MX_SCALE_ONE, dtype=torch.uint8, device=device
+    )
 
 
 def _mk_bf16(shape, device, gen_seed=1234):
@@ -373,8 +374,12 @@ def build_case_tensors(case: Case, quantized: bool, device):
         q = _mk_bf16((Tq, case.Hq, case.D), device).to(dtype)
         k = _mk_bf16((Tk, case.Hkv, case.D), device).to(dtype)
         v = _mk_bf16((Tk, case.Hkv, case.D), device).to(dtype)
-        cu_q = torch.tensor([0, *torch.tensor(case.q_lens).cumsum(0).tolist()], dtype=torch.int32, device=device)
-        cu_k = torch.tensor([0, *torch.tensor(case.k_lens).cumsum(0).tolist()], dtype=torch.int32, device=device)
+        cu_q = torch.tensor(
+            [0, *torch.tensor(case.q_lens).cumsum(0).tolist()], dtype=torch.int32, device=device
+        )
+        cu_k = torch.tensor(
+            [0, *torch.tensor(case.k_lens).cumsum(0).tolist()], dtype=torch.int32, device=device
+        )
         return {
             "kind": "tnd",
             "q": q,
@@ -400,7 +405,9 @@ def build_case_tensors(case: Case, quantized: bool, device):
         v_cache = v.reshape(blocks, page, case.Hkv, case.D).contiguous()
         table = torch.arange(blocks, dtype=torch.int32, device=device).reshape(case.B, bps)
         seqused = torch.full((case.B,), case.Sk, dtype=torch.int32, device=device)
-        cu_q = torch.tensor([0, *torch.tensor(case.q_lens).cumsum(0).tolist()], dtype=torch.int32, device=device)
+        cu_q = torch.tensor(
+            [0, *torch.tensor(case.q_lens).cumsum(0).tolist()], dtype=torch.int32, device=device
+        )
         return {
             "kind": "tnd_paged",
             "q": q,
@@ -496,20 +503,35 @@ def make_callable(case: Case, backend: str, device):
         if case.kind == "dense":
             if backend == "fa3_bf16":
                 fn = lambda: fa3.flash_attn_func(  # noqa: E731
-                    t["q"], t["k"], t["v"], causal=causal, return_attn_probs=True,
+                    t["q"],
+                    t["k"],
+                    t["v"],
+                    causal=causal,
+                    return_attn_probs=True,
                     num_splits=ns,
                 )
             elif backend == "fa3_mx":
                 bs = BlockScales(scales["q"], scales["k"], scales["v"])
                 fn = lambda: fa3.flash_attn_func(  # noqa: E731
-                    t["q"], t["k"], t["v"], causal=causal, return_attn_probs=True,
-                    scales=bs, num_splits=ns,
+                    t["q"],
+                    t["k"],
+                    t["v"],
+                    causal=causal,
+                    return_attn_probs=True,
+                    scales=bs,
+                    num_splits=ns,
                 )
             elif backend == "fa3_fp8":
                 fn = lambda: fa3.flash_attn_func(  # noqa: E731
-                    t["q"], t["k"], t["v"], causal=causal, return_attn_probs=True,
+                    t["q"],
+                    t["k"],
+                    t["v"],
+                    causal=causal,
+                    return_attn_probs=True,
                     num_splits=ns,
-                    q_descale=descs["q"], k_descale=descs["k"], v_descale=descs["v"],
+                    q_descale=descs["q"],
+                    k_descale=descs["k"],
+                    v_descale=descs["v"],
                 )
             else:
                 raise ValueError(backend)
@@ -517,23 +539,41 @@ def make_callable(case: Case, backend: str, device):
         if case.kind == "paged":
             if backend == "fa3_bf16":
                 fn = lambda: fa3.flash_attn_with_kvcache(  # noqa: E731
-                    t["q"], t["k_cache"], t["v_cache"],
-                    cache_seqlens=t["seqused_k"], page_table=t["page_table"],
-                    causal=causal, num_splits=ns, return_softmax_lse=True,
+                    t["q"],
+                    t["k_cache"],
+                    t["v_cache"],
+                    cache_seqlens=t["seqused_k"],
+                    page_table=t["page_table"],
+                    causal=causal,
+                    num_splits=ns,
+                    return_softmax_lse=True,
                 )
             elif backend == "fa3_mx":
                 bs = BlockScales(scales["q"], scales["k"], scales["v"])
                 fn = lambda: fa3.flash_attn_with_kvcache(  # noqa: E731
-                    t["q"], t["k_cache"], t["v_cache"],
-                    cache_seqlens=t["seqused_k"], page_table=t["page_table"],
-                    causal=causal, num_splits=ns, scales=bs, return_softmax_lse=True,
+                    t["q"],
+                    t["k_cache"],
+                    t["v_cache"],
+                    cache_seqlens=t["seqused_k"],
+                    page_table=t["page_table"],
+                    causal=causal,
+                    num_splits=ns,
+                    scales=bs,
+                    return_softmax_lse=True,
                 )
             elif backend == "fa3_fp8":
                 fn = lambda: fa3.flash_attn_with_kvcache(  # noqa: E731
-                    t["q"], t["k_cache"], t["v_cache"],
-                    cache_seqlens=t["seqused_k"], page_table=t["page_table"],
-                    causal=causal, num_splits=ns, return_softmax_lse=True,
-                    q_descale=descs["q"], k_descale=descs["k"], v_descale=descs["v"],
+                    t["q"],
+                    t["k_cache"],
+                    t["v_cache"],
+                    cache_seqlens=t["seqused_k"],
+                    page_table=t["page_table"],
+                    causal=causal,
+                    num_splits=ns,
+                    return_softmax_lse=True,
+                    q_descale=descs["q"],
+                    k_descale=descs["k"],
+                    v_descale=descs["v"],
                 )
             else:
                 raise ValueError(backend)
@@ -541,18 +581,29 @@ def make_callable(case: Case, backend: str, device):
         if case.kind == "tnd":
             if backend == "fa3_bf16":
                 fn = lambda: fa3.flash_attn_varlen_func(  # noqa: E731
-                    t["q"], t["k"], t["v"],
-                    cu_seqlens_q=t["cu_seqlens_q"], cu_seqlens_k=t["cu_seqlens_k"],
-                    max_seqlen_q=t["max_seqlen_q"], max_seqlen_k=t["max_seqlen_k"],
-                    causal=causal, return_attn_probs=True,
+                    t["q"],
+                    t["k"],
+                    t["v"],
+                    cu_seqlens_q=t["cu_seqlens_q"],
+                    cu_seqlens_k=t["cu_seqlens_k"],
+                    max_seqlen_q=t["max_seqlen_q"],
+                    max_seqlen_k=t["max_seqlen_k"],
+                    causal=causal,
+                    return_attn_probs=True,
                 )
             elif backend == "fa3_mx":
                 bs = BlockScales(scales["q"], scales["k"], scales["v"])
                 fn = lambda: fa3.flash_attn_varlen_func(  # noqa: E731
-                    t["q"], t["k"], t["v"],
-                    cu_seqlens_q=t["cu_seqlens_q"], cu_seqlens_k=t["cu_seqlens_k"],
-                    max_seqlen_q=t["max_seqlen_q"], max_seqlen_k=t["max_seqlen_k"],
-                    causal=causal, scales=bs, return_attn_probs=True,
+                    t["q"],
+                    t["k"],
+                    t["v"],
+                    cu_seqlens_q=t["cu_seqlens_q"],
+                    cu_seqlens_k=t["cu_seqlens_k"],
+                    max_seqlen_q=t["max_seqlen_q"],
+                    max_seqlen_k=t["max_seqlen_k"],
+                    causal=causal,
+                    scales=bs,
+                    return_attn_probs=True,
                 )
             else:
                 raise NotImplementedError("tensorwise FP8 TND benchmark not covered")
@@ -568,7 +619,9 @@ def make_callable(case: Case, backend: str, device):
                 return_softmax_lse=True,
             )
             if backend == "fa3_bf16":
-                fn = lambda: fa3.flash_attn_with_kvcache(t["q"], t["k_cache"], t["v_cache"], **kwargs)  # noqa: E731
+                fn = lambda: fa3.flash_attn_with_kvcache(  # noqa: E731
+                    t["q"], t["k_cache"], t["v_cache"], **kwargs
+                )
             elif backend == "fa3_mx":
                 bs = BlockScales(scales["q"], scales["k"], scales["v"])
                 fn = lambda: fa3.flash_attn_with_kvcache(  # noqa: E731
@@ -576,8 +629,13 @@ def make_callable(case: Case, backend: str, device):
                 )
             elif backend == "fa3_fp8":
                 fn = lambda: fa3.flash_attn_with_kvcache(  # noqa: E731
-                    t["q"], t["k_cache"], t["v_cache"], **kwargs,
-                    q_descale=descs["q"], k_descale=descs["k"], v_descale=descs["v"],
+                    t["q"],
+                    t["k_cache"],
+                    t["v_cache"],
+                    **kwargs,
+                    q_descale=descs["q"],
+                    k_descale=descs["k"],
+                    v_descale=descs["v"],
                 )
             else:
                 raise ValueError(backend)
@@ -588,18 +646,35 @@ def make_callable(case: Case, backend: str, device):
         if case.kind == "dense":
             if backend == "fa4_bf16":
                 fn = lambda: fa4.flash_attn_func(  # noqa: E731
-                    t["q"], t["k"], t["v"], causal=causal, num_splits=ns, return_lse=True,
+                    t["q"],
+                    t["k"],
+                    t["v"],
+                    causal=causal,
+                    num_splits=ns,
+                    return_lse=True,
                 )
             elif backend == "fa4_mx":
                 s = scales
                 fn = lambda: fa4.flash_attn_func(  # noqa: E731
-                    t["q"], t["k"], t["v"], causal=causal, num_splits=ns, return_lse=True,
-                    mx_scale_q=s["q"], mx_scale_k=s["k"], mx_scale_v=s["v"],
+                    t["q"],
+                    t["k"],
+                    t["v"],
+                    causal=causal,
+                    num_splits=ns,
+                    return_lse=True,
+                    mx_scale_q=s["q"],
+                    mx_scale_k=s["k"],
+                    mx_scale_v=s["v"],
                 )
             elif backend == "fa4_fp8":
                 tw = TensorwiseScales(descs["q"], descs["k"], descs["v"])
                 fn = lambda: fa4.flash_attn_func(  # noqa: E731
-                    t["q"], t["k"], t["v"], causal=causal, num_splits=ns, return_lse=True,
+                    t["q"],
+                    t["k"],
+                    t["v"],
+                    causal=causal,
+                    num_splits=ns,
+                    return_lse=True,
                     scales=tw,
                 )
             else:
@@ -626,8 +701,13 @@ def make_callable(case: Case, backend: str, device):
             elif backend == "fa4_mx":
                 s = scales
                 fn = lambda: fa4.flash_attn_varlen_func(  # noqa: E731
-                    t["q"], t["k_cache"], t["v_cache"], **base_kwargs,
-                    mx_scale_q=s["q"], mx_scale_k=s["k"], mx_scale_v=s["v"],
+                    t["q"],
+                    t["k_cache"],
+                    t["v_cache"],
+                    **base_kwargs,
+                    mx_scale_q=s["q"],
+                    mx_scale_k=s["k"],
+                    mx_scale_v=s["v"],
                 )
             elif backend == "fa4_fp8":
                 tw = TensorwiseScales(descs["q"], descs["k"], descs["v"])
@@ -651,8 +731,13 @@ def make_callable(case: Case, backend: str, device):
             elif backend == "fa4_mx":
                 s = scales
                 fn = lambda: fa4.flash_attn_varlen_func(  # noqa: E731
-                    t["q"], t["k"], t["v"], **base_kwargs,
-                    mx_scale_q=s["q"], mx_scale_k=s["k"], mx_scale_v=s["v"],
+                    t["q"],
+                    t["k"],
+                    t["v"],
+                    **base_kwargs,
+                    mx_scale_q=s["q"],
+                    mx_scale_k=s["k"],
+                    mx_scale_v=s["v"],
                 )
             else:
                 raise NotImplementedError("tensorwise FP8 TND benchmark not covered")
@@ -703,10 +788,11 @@ def bench_callable(fn, *, warmup: int, repeat: int):
 def attention_flops(case: Case) -> float:
     if case.kind in ("tnd", "tnd_paged"):
         q_total = sum(case.q_lens)
-        kv_total = sum(case.k_lens) if case.kind == "tnd" else case.Sk * case.B
         # B packed sequences; each query token attends its sequence's KV.
         if case.kind == "tnd":
-            flops = 4.0 * case.Hq * case.D * sum(qn * kn for qn, kn in zip(case.q_lens, case.k_lens))
+            flops = (
+                4.0 * case.Hq * case.D * sum(qn * kn for qn, kn in zip(case.q_lens, case.k_lens))
+            )
         else:
             flops = 4.0 * case.Hq * case.D * q_total * case.Sk
         return flops * (0.5 if case.causal else 1.0)
@@ -802,10 +888,34 @@ def run_suite(cases: list[Case], args):
     csv_path = out_dir / f"perf_{tag}.csv"
     json_path = out_dir / f"perf_{tag}.json"
     fields = [
-        "case_id", "suite", "backend", "fa", "quant", "shape", "kind", "B", "Sq", "Sk",
-        "Hq", "Hkv", "D", "causal", "layout", "page_size", "num_splits", "status",
-        "iters", "first_call_ms", "wall_ms_median", "wall_ms_min", "device_ms_median",
-        "device_ms_min", "tflops_wall", "tflops_device", "flops", "note",
+        "case_id",
+        "suite",
+        "backend",
+        "fa",
+        "quant",
+        "shape",
+        "kind",
+        "B",
+        "Sq",
+        "Sk",
+        "Hq",
+        "Hkv",
+        "D",
+        "causal",
+        "layout",
+        "page_size",
+        "num_splits",
+        "status",
+        "iters",
+        "first_call_ms",
+        "wall_ms_median",
+        "wall_ms_min",
+        "device_ms_median",
+        "device_ms_min",
+        "tflops_wall",
+        "tflops_device",
+        "flops",
+        "note",
     ]
     with csv_path.open("w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
@@ -824,8 +934,17 @@ def run_suite(cases: list[Case], args):
 
 def _input_bytes(case: Case, quant: str, t: dict, scales: dict | None, descs: dict | None) -> int:
     total = 0
-    for key in ("q", "k", "v", "k_cache", "v_cache", "page_table", "seqused_k",
-                "cu_seqlens_q", "cu_seqlens_k"):
+    for key in (
+        "q",
+        "k",
+        "v",
+        "k_cache",
+        "v_cache",
+        "page_table",
+        "seqused_k",
+        "cu_seqlens_q",
+        "cu_seqlens_k",
+    ):
         if key in t and isinstance(t[key], torch.Tensor):
             total += t[key].numel() * t[key].element_size()
     if scales:
@@ -929,13 +1048,23 @@ def run_memory(args):
     for case in cases:
         for fa in ("fa3", "fa4"):
             base = next(
-                (r for r in rows if r["case_id"] == case.case_id and r["backend"] == f"{fa}_bf16" and r["status"] == "ok"),
+                (
+                    r
+                    for r in rows
+                    if r["case_id"] == case.case_id
+                    and r["backend"] == f"{fa}_bf16"
+                    and r["status"] == "ok"
+                ),
                 None,
             )
             if base is None:
                 continue
             for r in rows:
-                if r["case_id"] == case.case_id and r["backend"].startswith(fa + "_") and r["status"] == "ok":
+                if (
+                    r["case_id"] == case.case_id
+                    and r["backend"].startswith(fa + "_")
+                    and r["status"] == "ok"
+                ):
                     r["theoretical_input_vs_bf16"] = round(
                         r["theoretical_input_bytes"] / base["theoretical_input_bytes"], 6
                     )
@@ -950,11 +1079,18 @@ def run_memory(args):
 
     csv_path = out_dir / "memory.csv"
     fields = [
-        "case_id", "backend", "status", "theoretical_input_bytes",
-        "measured_input_alloc_bytes", "measured_peak_alloc_bytes",
-        "measured_peak_delta_bytes", "theoretical_input_vs_bf16",
-        "measured_input_vs_bf16", "measured_peak_vs_bf16",
-        "mem_get_info_used_delta_bytes", "note",
+        "case_id",
+        "backend",
+        "status",
+        "theoretical_input_bytes",
+        "measured_input_alloc_bytes",
+        "measured_peak_alloc_bytes",
+        "measured_peak_delta_bytes",
+        "theoretical_input_vs_bf16",
+        "measured_input_vs_bf16",
+        "measured_peak_vs_bf16",
+        "mem_get_info_used_delta_bytes",
+        "note",
     ]
     with csv_path.open("w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
@@ -1032,7 +1168,7 @@ def run_startup(args):
         rec = {"kind": kind, "rc": proc.returncode, "process_wall_s": round(wall, 3)}
         for line in proc.stdout.splitlines():
             if line.startswith("STARTUP_JSON="):
-                rec.update(json.loads(line[len("STARTUP_JSON="):]))
+                rec.update(json.loads(line[len("STARTUP_JSON=") :]))
         if proc.returncode != 0:
             rec["error"] = (proc.stderr or proc.stdout)[-800:]
         results.append(rec)
@@ -1064,18 +1200,31 @@ def run_startup(args):
                     # get_scheduler_metadata signature is shared with upstream FA3.
                     cache_seqlens = torch.full((B,), Sk, dtype=torch.int32, device=device)
                     meta_args = dict(
-                        batch_size=B, max_seqlen_q=Sq, max_seqlen_k=Sk, num_heads_q=Hq,
-                        num_heads_kv=Hkv, headdim=D, cache_seqlens=cache_seqlens,
+                        batch_size=B,
+                        max_seqlen_q=Sq,
+                        max_seqlen_k=Sk,
+                        num_heads_q=Hq,
+                        num_heads_kv=Hkv,
+                        headdim=D,
+                        cache_seqlens=cache_seqlens,
                         qkv_dtype=torch.bfloat16 if quant == "bf16" else torch.float8_e4m3fn,
-                        page_size=None, causal=False, num_splits=0,
+                        page_size=None,
+                        causal=False,
+                        num_splits=0,
                     )
                     if quant == "mx":
                         meta_args["quant_mode"] = 2
                     get_meta = lambda: fa3.get_scheduler_metadata(**meta_args)  # noqa: E731
                 else:
                     meta_args = dict(
-                        max_seqlen_q=Sq, max_seqlen_k=Sk, nheads=Hq, nheads_kv=Hkv,
-                        headdim=D, num_splits=0, seqused_k=seqused, causal=False,
+                        max_seqlen_q=Sq,
+                        max_seqlen_k=Sk,
+                        nheads=Hq,
+                        nheads_kv=Hkv,
+                        headdim=D,
+                        num_splits=0,
+                        seqused_k=seqused,
+                        causal=False,
                         qkv_dtype=torch.bfloat16 if quant == "bf16" else torch.float8_e4m3fn,
                     )
                     if quant == "mx":
@@ -1088,52 +1237,100 @@ def run_startup(args):
                 # Time forward without and with scheduler_metadata.
                 if fa == "fa3":
                     if quant == "bf16":
+
                         def fn_plain():
                             return fa3.flash_attn_with_kvcache(
-                                t["q"], t["k"], t["v"], cache_seqlens=seqused,
+                                t["q"],
+                                t["k"],
+                                t["v"],
+                                cache_seqlens=seqused,
                                 return_softmax_lse=True,
                             )
                     else:
                         bs = BlockScales(scales["q"], scales["k"], scales["v"])
+
                         def fn_plain():
                             return fa3.flash_attn_with_kvcache(
-                                t["q"], t["k"], t["v"], cache_seqlens=seqused,
-                                scales=bs, return_softmax_lse=True,
+                                t["q"],
+                                t["k"],
+                                t["v"],
+                                cache_seqlens=seqused,
+                                scales=bs,
+                                return_softmax_lse=True,
                             )
+
                     def fn_meta():
                         return fa3.flash_attn_with_kvcache(
-                            t["q"], t["k"], t["v"], cache_seqlens=seqused,
-                            **({"scales": BlockScales(scales["q"], scales["k"], scales["v"])} if quant == "mx" else {}),
-                            scheduler_metadata=metadata, return_softmax_lse=True,
+                            t["q"],
+                            t["k"],
+                            t["v"],
+                            cache_seqlens=seqused,
+                            **(
+                                {"scales": BlockScales(scales["q"], scales["k"], scales["v"])}
+                                if quant == "mx"
+                                else {}
+                            ),
+                            scheduler_metadata=metadata,
+                            return_softmax_lse=True,
                         )
                 else:
-                    tw = TensorwiseScales(*[torch.ones(B, Hkv, device=device)] * 3)
                     if quant == "bf16":
+
                         def fn_plain():
                             return fa4.flash_attn_varlen_func(
-                                t["q"], t["k"], t["v"], seqused_k=seqused,
-                                max_seqlen_k=Sk, return_lse=True,
+                                t["q"],
+                                t["k"],
+                                t["v"],
+                                seqused_k=seqused,
+                                max_seqlen_k=Sk,
+                                return_lse=True,
                             )
+
                         def fn_meta():
                             return fa4.flash_attn_varlen_func(
-                                t["q"], t["k"], t["v"], seqused_k=seqused,
-                                max_seqlen_k=Sk, scheduler_metadata=metadata, return_lse=True,
+                                t["q"],
+                                t["k"],
+                                t["v"],
+                                seqused_k=seqused,
+                                max_seqlen_k=Sk,
+                                scheduler_metadata=metadata,
+                                return_lse=True,
                             )
                     else:
+
                         def fn_plain():
                             return fa4.flash_attn_varlen_func(
-                                t["q"], t["k"], t["v"], seqused_k=seqused,
-                                max_seqlen_k=Sk, return_lse=True,
-                                mx_scale_q=scales["q"], mx_scale_k=scales["k"], mx_scale_v=scales["v"],
+                                t["q"],
+                                t["k"],
+                                t["v"],
+                                seqused_k=seqused,
+                                max_seqlen_k=Sk,
+                                return_lse=True,
+                                mx_scale_q=scales["q"],
+                                mx_scale_k=scales["k"],
+                                mx_scale_v=scales["v"],
                             )
+
                         def fn_meta():
                             return fa4.flash_attn_varlen_func(
-                                t["q"], t["k"], t["v"], seqused_k=seqused,
-                                max_seqlen_k=Sk, scheduler_metadata=metadata, return_lse=True,
-                                mx_scale_q=scales["q"], mx_scale_k=scales["k"], mx_scale_v=scales["v"],
+                                t["q"],
+                                t["k"],
+                                t["v"],
+                                seqused_k=seqused,
+                                max_seqlen_k=Sk,
+                                scheduler_metadata=metadata,
+                                return_lse=True,
+                                mx_scale_q=scales["q"],
+                                mx_scale_k=scales["k"],
+                                mx_scale_v=scales["v"],
                             )
-                plain = bench_callable(fn_plain, warmup=args.warmup, repeat=max(args.decode_repeat, 20))
-                meta = bench_callable(fn_meta, warmup=args.warmup, repeat=max(args.decode_repeat, 20))
+
+                plain = bench_callable(
+                    fn_plain, warmup=args.warmup, repeat=max(args.decode_repeat, 20)
+                )
+                meta = bench_callable(
+                    fn_meta, warmup=args.warmup, repeat=max(args.decode_repeat, 20)
+                )
                 row.update(
                     meta_create_ms=round(meta_create_ms, 4),
                     meta_bytes=int(metadata.numel()),
@@ -1151,7 +1348,9 @@ def run_startup(args):
             gc.collect()
             torch.npu.empty_cache()
 
-    (out_dir / "startup.json").write_text(json.dumps({"startup": results, "metadata": meta_rows}, indent=2))
+    (out_dir / "startup.json").write_text(
+        json.dumps({"startup": results, "metadata": meta_rows}, indent=2)
+    )
     print(f"wrote {out_dir / 'startup.json'}", flush=True)
 
 
@@ -1189,8 +1388,10 @@ def record_env(out_dir: Path, device_index: int):
             ["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, capture_output=True, text=True
         ).stdout.strip()
         info["catlass_submodule"] = subprocess.run(
-            ["git", "rev-parse", "HEAD"], cwd=REPO_ROOT / "csrc" / "catlass",
-            capture_output=True, text=True,
+            ["git", "rev-parse", "HEAD"],
+            cwd=REPO_ROOT / "csrc" / "catlass",
+            capture_output=True,
+            text=True,
         ).stdout.strip()
         info["git_status"] = subprocess.run(
             ["git", "status", "--short"], cwd=REPO_ROOT, capture_output=True, text=True
@@ -1205,13 +1406,17 @@ def record_env(out_dir: Path, device_index: int):
     except Exception:
         pass
     (out_dir / "env.json").write_text(json.dumps(info, indent=2))
-    (out_dir / "env.txt").write_text(info.get("npu_smi", "") + "\n" + json.dumps(
-        {k: v for k, v in info.items() if k != "npu_smi"}, indent=2
-    ))
+    (out_dir / "env.txt").write_text(
+        info.get("npu_smi", "")
+        + "\n"
+        + json.dumps({k: v for k, v in info.items() if k != "npu_smi"}, indent=2)
+    )
 
 
 def parse_args():
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     p.add_argument(
         "--suite",
         choices=["prefill", "decode", "fd", "gqa", "memory", "startup", "env", "all"],
