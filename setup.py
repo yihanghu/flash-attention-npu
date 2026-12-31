@@ -1001,6 +1001,13 @@ src_ascend950_v3 += [ascend950_bwd_entry, ascend950_d512_bwd]
 src_ascend950_v3 += glob.glob(
     os.path.join(this_dir, "csrc/ascend950/flash_attn_npu_3", "combine_kernel.cpp"), recursive=True
 )
+# M3 Phase-A production native-MXFP8 forward launcher (ASC TU). This is the
+# kernel mha_fwd dispatches to for quantMode == 2; it always instantiates the
+# production instance (no P-scale readback, cross-core flag ids 0..6 only).
+src_ascend950_v3 += glob.glob(
+    os.path.join(this_dir, "csrc/ascend950/flash_attn_npu_3", "mx_fwd_kernel.cpp"),
+    recursive=True,
+)
 src_ascend950_v3.append(os.path.join(tree_dir, "ascend950", "tree_dispatch.cpp"))
 src_ascend910_v4 = glob.glob(
     os.path.join(this_dir, "csrc/ascend910/flash_attn_npu_4", "flash_api.cpp"), recursive=True

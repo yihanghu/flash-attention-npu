@@ -9,10 +9,10 @@
 #include "acl/acl.h"
 #include "kernel_common.hpp" // Format / CacheMode / PageShape / MaskCategory / CacheLayout
 // Tri-state quantMode values shared by the host entry and the ASC dispatch
-// TUs. The host derives 0 (BF16/FP16) and 1 (tensorwise FP8) from the input
-// dtype and the supplied scale kind; 2 (native MXFP8) is wired through the
-// launch ABI but has no FA3 kernel instance yet, so launch_fwd_dispatch()
-// traps on it instead of falling back to a BF16/FP8 kernel.
+// TUs. The host derives 0 (BF16/FP16), 1 (tensorwise FP8) and 2 (native MXFP8)
+// from the input dtype and the supplied scale kind; launch_fwd_dispatch()
+// routes quantMode == 2 to the production MX kernel (mx_fwd_kernel.cpp).
+#include "../common/mxfp8/mx_fwd_args.hpp"
 #include "../common/quant_mode.hpp"
 
 struct FwdLaunchArgs {
@@ -49,6 +49,18 @@ struct FwdLaunchArgs {
     uint8_t* k_descale_device = nullptr;
     uint8_t* v_descale_device = nullptr;
     FwdStorageParams storage;
+    // Native MXFP8 block scales: E8M0 bytes in the native head-major GM layout
+    // of csrc/ascend950/common/mxfp8/mx_layout.hpp, appended after storage so
+    // the existing launch ABI is untouched. Only consumed when
+    // quant_mode == kQuantModeMxFp8, which launch_fwd_dispatch() routes to the
+    // production MX kernel (mx_fwd_kernel.cpp) instead of a BF16/FP8 kernel.
+    uint8_t* q_mx_scale_device = nullptr;
+    uint8_t* k_mx_scale_device = nullptr;
+    uint8_t* v_mx_scale_device = nullptr;
+    // The complete production MX argument set (canonical padded operands, tile
+    // geometry and result strides). It is the tail of the struct so the existing
+    // aggregate initialisers stay valid.
+    FaMxFwd::MxFwdArgs mx_args{};
 };
 
 // Cross-frontend ABI guard: the host TU builds FwdLaunchArgs and ASC TUs
@@ -59,6 +71,12 @@ struct FwdLaunchArgs {
 static_assert(std::is_trivially_copyable<FwdLaunchArgs>::value, "cross-frontend launch ABI");
 static_assert(std::is_standard_layout<FwdLaunchArgs>::value, "cross-frontend launch ABI");
 static_assert(offsetof(FwdLaunchArgs, stream) == 24, "cross-frontend launch ABI");
+// The MX scale pointers plus the MX argument block are the tail of the launch
+// ABI: a member inserted in front of them, or a frontend that pads the tail
+// differently, must not slip through on one side only.
+static_assert(offsetof(FwdLaunchArgs, q_mx_scale_device) + 3 * sizeof(uint8_t*) + sizeof(FaMxFwd::MxFwdArgs) ==
+                  sizeof(FwdLaunchArgs),
+              "cross-frontend launch ABI");
 
 // Per-(dtype, layout) implementation, defined in fwd_dispatch_impl.hpp and
 // explicitly instantiated per (dtype, Format) in

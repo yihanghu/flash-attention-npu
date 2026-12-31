@@ -120,11 +120,11 @@ void launch_fwd_impl(const FwdLaunchArgs& a)
 [[gnu::used]] inline void launch_fwd_dispatch(const FwdLaunchArgs& a)
 {
     if (a.quant_mode == kQuantModeMxFp8) {
-        // No native MX kernel instance exists for FA3 yet. Trap instead of
-        // falling through to the BF16/FP8 kernels below; the host entry rejects
-        // MX before reaching here, so this is the last-resort guard against a
-        // silent non-MX launch.
-        __builtin_trap();
+        // Native MXFP8 has its own self-scheduling kernel (mx_fwd_kernel.cpp).
+        // Route it before the dtype/layout switch so an MX call can never fall
+        // through to a BF16 or tensorwise FP8 kernel.
+        FaMxFwd::mx_fwd_launch(a.mx_args, reinterpret_cast<void*>(a.stream));
+        return;
     }
     if (a.quant_mode == kQuantModeTensorwiseFp8) {
         if (a.layout == Format::TND) {

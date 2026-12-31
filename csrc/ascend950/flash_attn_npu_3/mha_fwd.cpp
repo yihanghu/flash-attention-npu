@@ -31,6 +31,9 @@
 #include "tilingdata.h"
 #include "fa_metadata_args.h"
 #include "device_triu_mask.h"
+// Native MXFP8 forward (design doc 10.2 / 10.3 / 10.5 / 10.8): a self-contained
+// head file shared by the C++ host TUs of this extension.
+#include "mx_fwd_host.hpp"
 #include "torch_npu/csrc/core/npu/NPUStream.h"
 #include "torch_npu/csrc/core/npu/NPUGraphsUtils.h"
 #include "torch_npu/csrc/framework/OpCommand.h"
@@ -120,14 +123,40 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
         TORCH_CHECK(is_e8m0(*scale), name, " must hold E8M0 bytes (torch.uint8 or torch.float8_e8m0fnu)");
     }
     if (mx_mode) {
-        // The launch contract is wired (FwdLaunchArgs::q/k/v_mx_scale_device,
-        // kQuantModeMxFp8, tri-state tiling and metadata), but no native MX
-        // kernel instance exists yet. Reject before any device work so an MX
-        // call can never be misread as tensorwise FP8 or silently fall back to
-        // a BF16 kernel.
-        TORCH_CHECK(false, "native MXFP8 (quantMode=2) has no kernel instance yet: mha_fwd cannot run it. "
-                           "Use get_scheduler_metadata(quant_mode=2) for MX scheduler metadata, or the "
-                           "catlass_dsl MXFP8 path for MX attention.");
+        // Native MXFP8 delegates to its own host entry before the shared v3 body
+        // runs, so that paged K/V may stay non-contiguous (the shared body
+        // force-checks contiguity for every quantized mode at the CHECK_CONTIGUOUS
+        // pair below) and so MX keeps its own self-scheduling kernel.
+        //
+        // The generic v3 rejections live downstream of this delegate, so repeat
+        // the ones MX must honour too.
+        TORCH_CHECK(!leftpad_k_.has_value(), "950 backend (v3) does not support leftpad_k");
+        TORCH_CHECK(!rotary_cos_.has_value() && !rotary_sin_.has_value() && !seqlens_rotary_.has_value(),
+                    "950 backend (v3) does not support rotary embedding");
+        TORCH_CHECK(attention_chunk == 0, "950 backend (v3) does not support attention_chunk");
+        TORCH_CHECK(!k_new_.has_value() && !v_new_.has_value() && !q_v_.has_value() && !cu_seqlens_k_new_.has_value() &&
+                        !kv_batch_idx_.has_value(),
+                    "950 backend (v3) does not support KV-cache update inputs");
+        TORCH_CHECK(!pack_gqa_.has_value() || !pack_gqa_.value(), "950 backend (v3) does not support pack_gqa");
+        TORCH_CHECK(num_splits >= 0 && num_splits <= static_cast<int64_t>(blockDim),
+                    "950 backend (v3) requires num_splits in [0, ", blockDim, "]");
+        TORCH_CHECK(softcap >= 0.0f, "softcap must be non-negative (0.0 disables softcap)");
+        TORCH_CHECK(q.device().type() == at::kPrivateUse1, "query must be on NPU");
+        TORCH_CHECK(k.device() == q.device() && v.device() == q.device(),
+                    "query, key and value must be on the same NPU device");
+        TORCH_CHECK(k.dtype() == q_dtype, "query and key must have the same dtype");
+        TORCH_CHECK(v.dtype() == q_dtype, "query and value must have the same dtype");
+        // E8M0 block scales may arrive either on the mx_scale_* slots or on the
+        // descale slots (never both, checked above); all three are required.
+        const auto& mxScaleQ = mx_scale_q_.has_value() ? mx_scale_q_ : q_descale_;
+        const auto& mxScaleK = mx_scale_k_.has_value() ? mx_scale_k_ : k_descale_;
+        const auto& mxScaleV = mx_scale_v_.has_value() ? mx_scale_v_ : v_descale_;
+        TORCH_CHECK(mxScaleQ.has_value() && mxScaleK.has_value() && mxScaleV.has_value(),
+                    "native MXFP8 (quantMode=2) requires all three E8M0 block-scale tensors (query, key and value)");
+        return FaMxFwd::mx_fwd_host(q, k, v, out_, cu_seqlens_q_, cu_seqlens_k_, seqused_q_, seqused_k_, max_seqlen_q_,
+                                    max_seqlen_k_, page_table_, softmax_scale_, is_causal, window_size_left,
+                                    window_size_right, softcap, num_splits, return_softmax_lse, scheduler_metadata_,
+                                    layout, mxScaleQ.value(), mxScaleK.value(), mxScaleV.value());
     }
     TORCH_CHECK(q.device().type() == at::kPrivateUse1, "query must be on NPU");
     TORCH_CHECK(k.device() == q.device() && v.device() == q.device(),

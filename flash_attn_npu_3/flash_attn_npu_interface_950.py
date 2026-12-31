@@ -10,12 +10,26 @@ import torch
 from torch.utils import _python_dispatch
 
 # Shared scale types: FA3 and FA4 must expose the exact same objects, so they are
-# defined once in flash_attn_npu_common and only re-exported here. The MXFP8
-# ``scales`` argument itself is wired in a later milestone; the existing
-# tensorwise descale path is unchanged.
+# defined once in flash_attn_npu_common and only re-exported here. The public
+# ``scales=`` argument accepts ``BlockScales`` and routes to the native C++ MXFP8
+# forward; the existing tensorwise descale path is unchanged when ``scales=None``.
+from flash_attn_npu_common.mxfp8_utils import (
+    expected_paged_logical_scale_shapes as _expected_paged_logical_scale_shapes,
+)
 from flash_attn_npu_common.scales import (
+    MX_PAIR as _MX_PAIR,
     BlockScales as BlockScales,
     TensorwiseScales as TensorwiseScales,
+    canonicalize_scale as _canonicalize_scale,
+    expected_block_scale_shapes as _expected_block_scale_shapes,
+    pad_qk_scale_pairs as _pad_qk_scale_pairs,
+    pad_v_scale_groups as _pad_v_scale_groups,
+    require_fp8_qkv as _require_fp8_qkv,
+    require_inference_only as _require_inference_only,
+    require_mx_scale_tensors as _require_mx_scale_tensors,
+    require_supported_head_dims as _require_supported_head_dims,
+    scale_pairs as _scale_pairs,
+    to_native_scale as _to_native_scale,
 )
 
 # isort: off
@@ -249,7 +263,7 @@ def _paged_kv_inner_layout(x):
     return None
 
 
-def _prepare_forward_qkv(q, k, v, page_table, *, append_kv):
+def _prepare_forward_qkv(q, k, v, page_table, *, append_kv, native_mx=False):
     """Apply the same forward stride policy as FA4 and FIA.
 
     Dense operands use fixed packed kernel strides and are materialized. Paged
@@ -260,8 +274,15 @@ def _prepare_forward_qkv(q, k, v, page_table, *, append_kv):
     Append-KV is the exception: replacing a cache with a temporary contiguous
     copy would lose the API's in-place cache update, so an unsupported cache
     view is rejected instead of copied.
+
+    ``native_mx`` selects the native MXFP8 host, which canonicalizes K/V itself
+    and reads paged caches through the logical ``[page, token, head, dim]``
+    view, so no forced contiguous copy is made here (design doc 10.2: paged
+    non-contiguous K/V views are accepted for MX only).
     """
     q = q.contiguous()
+    if native_mx:
+        return q, k, v
     # The FP8 kernel still uses packed page addressing.
     if page_table is None or q.dtype == torch.float8_e4m3fn:
         if append_kv and (not k.is_contiguous() or not v.is_contiguous()):
@@ -279,6 +300,159 @@ def _prepare_forward_qkv(q, k, v, page_table, *, append_kv):
             "FA3 append-KV requires paged K/V caches with the same packed BBND or BNBD inner layout"
         )
     return q, k.contiguous(), v.contiguous()
+
+
+_MX_LAYOUT_NAMES = {
+    _LAYOUT_TND: "TND",
+    _LAYOUT_BSND: "BSND",
+    _LAYOUT_BNSD: "BNSD",
+}
+
+
+def _to_native_mx_scales(
+    q, k, v, *, layout, page_table, mx_scale_q, mx_scale_k, mx_scale_v, cu_seqlens_q=None
+):
+    """Convert public E8M0 block scales into the native head-major MX form.
+
+    The native MX host walks contiguous uint8 buffers shaped
+    ``[B, H, S, G, 2]`` (Q/K), ``[T, H, G, 2]`` (packed TND Q/K) and
+    ``[B, H, P, Dv, 2]`` / ``[capacity, H, Dv, 2]`` (V), so the public
+    ``BlockScales`` layout is permuted here (``BSND`` only; ``BNSD`` and
+    ``TND`` are already head-major). Padding-only E8M0 slots are filled with
+    ``1.0`` so a caller-supplied ``NaN`` byte can never reach the zero-padded
+    data, while the V column padding to ``DvPad`` stays in C++ (the host
+    accepts either ``Dv`` or ``DvPad`` columns and zero-fills the canonical
+    tail itself).
+
+    Paged K/V scales follow the logical sequence layout of
+    :mod:`flash_attn_npu_common.mxfp8_utils` and are independent of
+    ``page_table``: the data is gathered by the host, the scales are not.
+    Paged K/V scale caches are always logical BSND, including when the query
+    is packed TND, so their batch size comes from ``cu_seqlens_q``.
+    """
+    name = _MX_LAYOUT_NAMES.get(layout)
+    if name is None:
+        raise ValueError(f"950 backend (v3) received an unsupported layout code ({layout})")
+    if page_table is not None and name == "BNSD":
+        # Match the BF16 FA3 950 host: same RuntimeError and exact same text
+        # (design doc 10.9: paged+BNSD stays rejected, no mode-specific class).
+        raise RuntimeError(
+            "950 backend (v3) BNSD layout requires rank-4, non-paged key/value tensors with "
+            "the same (B, H, S, D) layout as the query"
+        )
+    is_varlen_q = cu_seqlens_q is not None
+    if (name == "TND") != is_varlen_q:
+        raise ValueError(
+            "950 backend (v3) layout code conflicts with cu_seqlens_q: TND requires it, "
+            "BSND and BNSD forbid it"
+        )
+    if name == "TND":
+        if q.dim() != 3:
+            raise ValueError("query must be rank 3 in TND layout")
+        expected_kv_dim = 3 if page_table is None else 4
+    else:
+        if q.dim() != 4:
+            raise ValueError("query must be rank 4 in BSND layout")
+        expected_kv_dim = 4
+    if k.dim() != expected_kv_dim or v.dim() != expected_kv_dim:
+        raise ValueError(f"key and value must both be rank {expected_kv_dim}")
+    _require_fp8_qkv(q, k, v)
+    _require_mx_scale_tensors((mx_scale_q, mx_scale_k, mx_scale_v), device=q.device)
+    _require_inference_only(q, k, v, mx_scale_q, mx_scale_k, mx_scale_v)
+    dqk, dv = q.shape[-1], v.shape[-1]
+    _require_supported_head_dims(dqk, dv)
+
+    kv_scale_layout = name
+    v_pad_groups = True
+    if page_table is None:
+        if name == "TND":
+            expected_q, expected_k, expected_v = _expected_block_scale_shapes(q, k, v, layout="TND")
+            kv_capacity = mx_scale_k.shape[1]
+            v_pad_groups = False
+        else:
+            expected = _expected_block_scale_shapes(q, k, v, layout=name)
+            kv_capacity = mx_scale_k.shape[1] if name == "BSND" else mx_scale_k.shape[2]
+    else:
+        # Paged K/V are [page, token, head, dim]; the scale caches stay in the
+        # logical sequence layout (always BSND for MX), so the capacity comes
+        # from the K scale and the batch comes from the query layout.
+        if name == "TND":
+            batch = cu_seqlens_q.numel() - 1
+        else:
+            batch = q.shape[0]
+        kv_capacity = mx_scale_k.shape[1]
+        expected_k, expected_v = _expected_paged_logical_scale_shapes(
+            batch, kv_capacity, k.shape[2], dqk, dv, layout="BSND"
+        )
+        q_shape = (
+            (q.shape[0], q.shape[1], _scale_pairs(dqk), _MX_PAIR)
+            if name == "TND"
+            else (q.shape[0], q.shape[1], q.shape[2], _scale_pairs(dqk), _MX_PAIR)
+        )
+        expected = (q_shape, expected_k, expected_v)
+        kv_scale_layout = "BSND"
+
+    if name == "TND" and page_table is None:
+        for scale, want, role in zip(
+            (mx_scale_q, mx_scale_k), (expected_q, expected_k), ("q", "k")
+        ):
+            if tuple(scale.shape) != tuple(want):
+                raise ValueError(
+                    f"native MXFP8 {role} scale shape must be {tuple(want)}, got {tuple(scale.shape)}"
+                )
+        v_shape = tuple(mx_scale_v.shape)
+        want_v = tuple(expected_v)
+        if len(v_shape) != 4 or v_shape[1:] != want_v[1:] or v_shape[0] < want_v[0]:
+            raise ValueError(
+                f"native MXFP8 v scale shape must be [capacity>= {want_v[0]}, {want_v[1]}, "
+                f"{want_v[2]}, 2] with any capacity >= {want_v[0]} covering the packed keys, "
+                f"got {v_shape}"
+            )
+    else:
+        for scale, want, role in zip(
+            (mx_scale_q, mx_scale_k, mx_scale_v), expected, ("q", "k", "v")
+        ):
+            if tuple(scale.shape) != tuple(want):
+                raise ValueError(
+                    f"native MXFP8 {role} scale shape must be {tuple(want)}, got {tuple(scale.shape)}"
+                )
+
+    q_native = _canonicalize_scale(
+        _pad_qk_scale_pairs(_to_native_scale(mx_scale_q, layout=name, role="q"), head_dim=dqk)
+    )
+    k_native = _canonicalize_scale(
+        _pad_qk_scale_pairs(
+            _to_native_scale(mx_scale_k, layout=kv_scale_layout, role="k"), head_dim=dqk
+        )
+    )
+    v_scale_native = _to_native_scale(mx_scale_v, layout=kv_scale_layout, role="v")
+    if v_pad_groups:
+        v_scale_native = _pad_v_scale_groups(v_scale_native, seqlen=kv_capacity)
+    v_native = _canonicalize_scale(v_scale_native)
+    return q_native, k_native, v_native
+
+
+def _resolve_scales(scales, q_descale, k_descale, v_descale):
+    """Resolve the public ``scales=`` argument into internal scale slots.
+
+    ``scales=None`` leaves the historical descale route untouched. Only
+    ``BlockScales`` is accepted on the FA3 native MXFP8 route; the old
+    tensorwise FP8 route keeps using the explicit q/k/v_descale arguments.
+    """
+    if scales is None:
+        return q_descale, k_descale, v_descale, None, None, None
+    if isinstance(scales, TensorwiseScales):
+        raise NotImplementedError(
+            "TensorwiseScales is not accepted by scales= on Ascend 950 backend (v3); "
+            "pass q_descale/k_descale/v_descale directly"
+        )
+    if not isinstance(scales, BlockScales):
+        raise TypeError("scales must be a BlockScales or TensorwiseScales instance or None")
+    if any(x is not None for x in (q_descale, k_descale, v_descale)):
+        raise ValueError(
+            "scales=BlockScales cannot be combined with non-empty q_descale/k_descale/v_descale"
+        )
+    return None, None, None, scales.q, scales.k, scales.v
 
 
 def _validate_varlen_query(q, cu_seqlens_q, *, max_seqlen_q=None):
@@ -334,12 +508,21 @@ def _flash_attn_forward_impl(
     attn_mask_packed_keep: Optional[torch.Tensor] = None,
     use_mask_context: bool = False,
     auto_kv_metadata: bool = False,
+    mx_scale_q: Optional[torch.Tensor] = None,
+    mx_scale_k: Optional[torch.Tensor] = None,
+    mx_scale_v: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     if use_mask_context:
         attn_mask, attn_mask_packed_keep = _read_mask_context()
+    quant_mode = _quant_mode(q, q_descale, k_descale, v_descale, mx_scale_q, mx_scale_k, mx_scale_v)
+    native_mx = quant_mode == _QUANT_MODE_MXFP8
     if cu_seqlens_q is not None:
         _validate_varlen_query(q, cu_seqlens_q, max_seqlen_q=max_seqlen_q)
     if attn_mask is not None or attn_mask_packed_keep is not None:
+        if native_mx:
+            raise NotImplementedError(
+                "950 backend (v3) native MXFP8 Phase A does not support custom masks"
+            )
         validate_forward(
             q,
             attn_mask,
@@ -355,11 +538,36 @@ def _flash_attn_forward_impl(
         native_fwd = flash_attn_npu_3_950.tree_fwd
         mask_args = (attn_mask, attn_mask_packed_keep, auto_kv_metadata)
     else:
+        if native_mx:
+            if scheduler_metadata is not None:
+                raise NotImplementedError(
+                    "native MXFP8 on 950 backend (v3) Phase A does not support scheduler_metadata"
+                )
+            if num_splits not in (0, 1):
+                raise NotImplementedError(
+                    "native MXFP8 on 950 backend (v3) Phase A does not support num_splits > 1"
+                )
         native_fwd = flash_attn_npu_3_950.fwd
         mask_args = ()
     q, k, v = _prepare_forward_qkv(
-        q, k, v, page_table, append_kv=k_new is not None or v_new is not None
+        q,
+        k,
+        v,
+        page_table,
+        append_kv=k_new is not None or v_new is not None,
+        native_mx=native_mx,
     )
+    if native_mx:
+        # E8M0 block scales may arrive on either slot; move them onto the native
+        # mx_scale_* slots (the C++ host rejects both at once) and hand the host
+        # the contiguous head-major buffers it walks. Column padding of the V
+        # scale stays in C++, which owns the canonical buffers.
+        if mx_scale_q is None:
+            mx_scale_q, q_descale = q_descale, None
+        if mx_scale_k is None:
+            mx_scale_k, k_descale = k_descale, None
+        if mx_scale_v is None:
+            mx_scale_v, v_descale = v_descale, None
     k_new, v_new = (_maybe_contiguous(x) for x in (k_new, v_new))
     q_descale, k_descale, v_descale = (
         _maybe_contiguous(x) for x in (q_descale, k_descale, v_descale)
@@ -368,12 +576,34 @@ def _flash_attn_forward_impl(
         _maybe_contiguous(x) for x in (cu_seqlens_q, cu_seqlens_k, cu_seqlens_k_new)
     )
     seqused_q, seqused_k = (_maybe_contiguous(x) for x in (seqused_q, seqused_k))
-    page_table, kv_batch_idx, leftpad_k = (
-        _maybe_contiguous(x) for x in (page_table, kv_batch_idx, leftpad_k)
-    )
+    kv_batch_idx, leftpad_k = (_maybe_contiguous(x) for x in (kv_batch_idx, leftpad_k))
+    # Native MX validates page_table contiguity in C++ exactly like BF16; do not
+    # silently canonicalize a non-contiguous table on the MX route.
+    if not native_mx:
+        page_table = _maybe_contiguous(page_table)
     rotary_cos, rotary_sin = (_maybe_contiguous(x) for x in (rotary_cos, rotary_sin))
     seqlens_rotary = _maybe_contiguous(seqlens_rotary)
+    if native_mx:
+        mx_scale_q, mx_scale_k, mx_scale_v = _to_native_mx_scales(
+            q,
+            k,
+            v,
+            layout=layout,
+            page_table=page_table,
+            mx_scale_q=mx_scale_q,
+            mx_scale_k=mx_scale_k,
+            mx_scale_v=mx_scale_v,
+            cu_seqlens_q=cu_seqlens_q,
+        )
 
+    if not mask_args:
+        fwd_kwargs = {
+            "mx_scale_q": mx_scale_q,
+            "mx_scale_k": mx_scale_k,
+            "mx_scale_v": mx_scale_v,
+        }
+    else:
+        fwd_kwargs = {}
     out_t, softmax_lse = native_fwd(
         q,
         k,
@@ -412,6 +642,7 @@ def _flash_attn_forward_impl(
         return_softmax_lse,
         layout,
         *mask_args,
+        **fwd_kwargs,
     )
 
     return out_t, softmax_lse
@@ -486,14 +717,18 @@ def _flash_attn_forward_fake(
     attn_mask_packed_keep=None,
     use_mask_context=False,
     auto_kv_metadata=False,
+    mx_scale_q=None,
+    mx_scale_k=None,
+    mx_scale_v=None,
 ):
     is_varlen_q = cu_seqlens_q is not None
     if is_varlen_q:
         _validate_varlen_query(q, cu_seqlens_q, max_seqlen_q=max_seqlen_q)
-    # Only tensorwise FP8 narrows the output to BF16; native MXFP8 keeps the
+    # Both quantized modes narrow the output to BF16 and never inherit Q's fp8
+    # dtype (design doc 10.5 decision 1); only an unquantized call keeps the
     # caller's dtype, exactly like the C++ entry.
-    mode = _quant_mode(q, q_descale, k_descale, v_descale)
-    out_dtype = torch.bfloat16 if mode == _QUANT_MODE_TENSORWISE_FP8 else q.dtype
+    mode = _quant_mode(q, q_descale, k_descale, v_descale, mx_scale_q, mx_scale_k, mx_scale_v)
+    out_dtype = torch.bfloat16 if mode != _QUANT_MODE_NONE else q.dtype
     head_size_v = v.size(-1)
 
     if is_varlen_q:
@@ -1164,6 +1399,9 @@ def _training_forward(
     q_descale=None,
     k_descale=None,
     v_descale=None,
+    mx_scale_q=None,
+    mx_scale_k=None,
+    mx_scale_v=None,
 ):
     if seqused_k is None and cu_seqlens_q is None:
         kv_seqlen = k.shape[2] if layout == _LAYOUT_BNSD else k.shape[1]
@@ -1211,6 +1449,9 @@ def _training_forward(
         0,
         True,  # return_softmax_lse (needed by the backward)
         layout,
+        mx_scale_q=mx_scale_q,
+        mx_scale_k=mx_scale_k,
+        mx_scale_v=mx_scale_v,
     )
 
 
@@ -1236,6 +1477,9 @@ class FlashAttnFunc(torch.autograd.Function):
         sm_margin,
         return_softmax,
         scheduler_metadata,
+        mx_scale_q=None,
+        mx_scale_k=None,
+        mx_scale_v=None,
     ):
         if qv is not None:
             raise NotImplementedError("Ascend950 v3 training scaffold only supports q/k/v inputs")
@@ -1249,12 +1493,9 @@ class FlashAttnFunc(torch.autograd.Function):
             )
         if softmax_scale is None:
             softmax_scale = q.shape[-1] ** (-0.5)
-        quant_mode = _quant_mode(q, q_descale, k_descale, v_descale)
-        if quant_mode == _QUANT_MODE_MXFP8:
-            raise NotImplementedError(
-                "Ascend950 v3 training scaffold has no native MXFP8 path: MX block scales "
-                "are not wired into the autograd scaffold"
-            )
+        quant_mode = _quant_mode(
+            q, q_descale, k_descale, v_descale, mx_scale_q, mx_scale_k, mx_scale_v
+        )
 
         # get_scheduler_metadata only takes numbers and reads them as BSND, so the sizes
         # below come from the pre-detection shapes; BNSD only re-views the same storage.
@@ -1262,8 +1503,31 @@ class FlashAttnFunc(torch.autograd.Function):
         seqlen_k, num_heads_kv = k.shape[1], k.shape[2]
         headdim_v = v.shape[3]
 
+        q_in, k_in, v_in = q, k, v
         layout, q, k, v, out_transposed = _detect_layout(q, k, v, None, None)
-        if scheduler_metadata is None:
+        if layout == _LAYOUT_BNSD and quant_mode == _QUANT_MODE_MXFP8:
+            # `_detect_layout` handed the kernel transposed (BNSD-logical) views
+            # of BSND-shaped operands. Native MX scales follow the caller's
+            # logical operand shape, so convert them to the native head-major
+            # form here; `_flash_attn_forward` then revalidates them against the
+            # BNSD layout it sees and the conversion is a no-op.
+            if mx_scale_q is None:
+                mx_scale_q, q_descale = q_descale, None
+            if mx_scale_k is None:
+                mx_scale_k, k_descale = k_descale, None
+            if mx_scale_v is None:
+                mx_scale_v, v_descale = v_descale, None
+            mx_scale_q, mx_scale_k, mx_scale_v = _to_native_mx_scales(
+                q_in,
+                k_in,
+                v_in,
+                layout=_LAYOUT_BSND,
+                page_table=None,
+                mx_scale_q=mx_scale_q,
+                mx_scale_k=mx_scale_k,
+                mx_scale_v=mx_scale_v,
+            )
+        if scheduler_metadata is None and quant_mode != _QUANT_MODE_MXFP8:
             meta_cache_seqlens = torch.full(
                 (batch_size,), seqlen_k, dtype=torch.int32, device=q.device
             )
@@ -1300,6 +1564,9 @@ class FlashAttnFunc(torch.autograd.Function):
             q_descale=q_descale,
             k_descale=k_descale,
             v_descale=v_descale,
+            mx_scale_q=mx_scale_q,
+            mx_scale_k=mx_scale_k,
+            mx_scale_v=mx_scale_v,
         )
         ctx.quant_mode = quant_mode
         ctx.save_for_backward(q, k, v, out, softmax_lse)
@@ -1341,7 +1608,7 @@ class FlashAttnFunc(torch.autograd.Function):
             ctx.deterministic,
             ctx.sm_margin,
         )
-        return dq, dk, dv, *((None,) * 15)
+        return dq, dk, dv, *((None,) * 18)
 
 
 class FlashAttnVarlenFunc(torch.autograd.Function):
@@ -1372,6 +1639,9 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
         sm_margin,
         return_softmax,
         scheduler_metadata,
+        mx_scale_q=None,
+        mx_scale_k=None,
+        mx_scale_v=None,
     ):
         if qv is not None:
             raise NotImplementedError("Ascend950 v3 does not support qv")
@@ -1385,21 +1655,24 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             )
         if softmax_scale is None:
             softmax_scale = q.shape[-1] ** (-0.5)
-        quant_mode = _quant_mode(q, q_descale, k_descale, v_descale)
-        if quant_mode == _QUANT_MODE_MXFP8:
-            raise NotImplementedError(
-                "Ascend950 v3 training scaffold has no native MXFP8 path: MX block scales "
-                "are not wired into the autograd scaffold"
-            )
+        quant_mode = _quant_mode(
+            q, q_descale, k_descale, v_descale, mx_scale_q, mx_scale_k, mx_scale_v
+        )
 
         seqused_q = _maybe_contiguous(seqused_q)
         seqused_k = _maybe_contiguous(seqused_k)
         cu_seqlens_q = _maybe_contiguous(cu_seqlens_q)
         cu_seqlens_k = _maybe_contiguous(cu_seqlens_k)
-        _validate_varlen_query(q, cu_seqlens_q)
+        # Native MX Phase A also supports the empty packed query (total_q == 0,
+        # max_seqlen_q == 0); keep the legacy quant/unquant validation untouched.
+        _validate_varlen_query(
+            q,
+            cu_seqlens_q,
+            max_seqlen_q=max_seqlen_q if quant_mode == _QUANT_MODE_MXFP8 else None,
+        )
         # The packed varlen query (cu_seqlens_q present) is always TND, never BNSD.
         layout = _LAYOUT_TND
-        if scheduler_metadata is None:
+        if scheduler_metadata is None and quant_mode != _QUANT_MODE_MXFP8:
             scheduler_metadata = _get_scheduler_metadata_op(
                 cu_seqlens_q.numel() - 1,
                 max_seqlen_q,
@@ -1440,6 +1713,9 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             q_descale=q_descale,
             k_descale=k_descale,
             v_descale=v_descale,
+            mx_scale_q=mx_scale_q,
+            mx_scale_k=mx_scale_k,
+            mx_scale_v=mx_scale_v,
         )
         ctx.quant_mode = quant_mode
         ctx.save_for_backward(
@@ -1481,7 +1757,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             ctx.deterministic,
             ctx.sm_margin,
         )
-        return dq, dk, dv, *((None,) * 21)
+        return dq, dk, dv, *((None,) * 24)
 
 
 def flash_attn_func(
@@ -1502,7 +1778,11 @@ def flash_attn_func(
     deterministic=False,
     sm_margin=0,
     return_attn_probs=False,
+    scales=None,
 ):
+    q_descale, k_descale, v_descale, mx_scale_q, mx_scale_k, mx_scale_v = _resolve_scales(
+        scales, q_descale, k_descale, v_descale
+    )
     return FlashAttnFunc.apply(
         q,
         k,
@@ -1522,6 +1802,9 @@ def flash_attn_func(
         sm_margin,
         return_attn_probs,
         None,
+        mx_scale_q,
+        mx_scale_k,
+        mx_scale_v,
     )
 
 
@@ -1549,7 +1832,11 @@ def flash_attn_varlen_func(
     deterministic=False,
     sm_margin=0,
     return_attn_probs=False,
+    scales=None,
 ):
+    q_descale, k_descale, v_descale, mx_scale_q, mx_scale_k, mx_scale_v = _resolve_scales(
+        scales, q_descale, k_descale, v_descale
+    )
     return FlashAttnVarlenFunc.apply(
         q,
         k,
@@ -1575,6 +1862,9 @@ def flash_attn_varlen_func(
         sm_margin,
         return_attn_probs,
         None,
+        mx_scale_q,
+        mx_scale_k,
+        mx_scale_v,
     )
 
 
@@ -1609,6 +1899,7 @@ def flash_attn_with_kvcache(
     pack_gqa=None,
     sm_margin=0,
     return_softmax_lse=False,
+    scales=None,
 ):
     """
     If k and v are not None, k_cache and v_cache will be updated *inplace* with the new values from
@@ -1702,6 +1993,29 @@ def flash_attn_with_kvcache(
             logsumexp of each row of the matrix QK^T * scaling (e.g., log of the softmax
             normalization factor).
     """
+    q_descale, k_descale, v_descale, mx_scale_q, mx_scale_k, mx_scale_v = _resolve_scales(
+        scales, q_descale, k_descale, v_descale
+    )
+    quant_mode = _quant_mode(q, q_descale, k_descale, v_descale, mx_scale_q, mx_scale_k, mx_scale_v)
+    native_mx = quant_mode == _QUANT_MODE_MXFP8
+    if native_mx:
+        if k is not None or v is not None or cu_seqlens_k_new is not None:
+            raise NotImplementedError(
+                "native MXFP8 on 950 backend (v3) Phase A supports read-only KV caches only; "
+                "KV-cache update inputs (k/v/cu_seqlens_k_new) are not supported"
+            )
+        if rotary_cos is not None or rotary_sin is not None or rotary_seqlens is not None:
+            raise NotImplementedError(
+                "native MXFP8 on 950 backend (v3) Phase A does not support rotary embedding"
+            )
+        if scheduler_metadata is not None:
+            raise NotImplementedError(
+                "native MXFP8 on 950 backend (v3) Phase A does not support scheduler_metadata"
+            )
+        if num_splits not in (0, 1):
+            raise NotImplementedError(
+                "native MXFP8 on 950 backend (v3) Phase A does not support num_splits > 1"
+            )
     attn_mask, attn_mask_packed_keep, use_mask_context = _get_custom_masks()
     if attn_mask is not None or attn_mask_packed_keep is not None:
         validate_cache(
@@ -1728,6 +2042,7 @@ def flash_attn_with_kvcache(
         cache_seqlens = _maybe_contiguous(cache_seqlens)
 
     # cu_seqlens_q pins the layout to TND; otherwise _detect_layout picks BSND or BNSD.
+    q_in, k_in, v_in = q, k_cache, v_cache
     if cu_seqlens_q is not None:
         layout, out_transposed = _LAYOUT_TND, False
     else:
@@ -1739,10 +2054,26 @@ def flash_attn_with_kvcache(
         layout, q, k_cache, v_cache, out_transposed = _detect_layout(
             q, k_cache, v_cache, page_table, None
         )
+        if layout == _LAYOUT_BNSD and native_mx:
+            # Public scales follow the caller's logical BSND shape; convert them
+            # to the native head-major form before forwarding the transposed
+            # BNSD views (`_flash_attn_forward` then revalidates them as a
+            # no-op against BNSD).
+            mx_scale_q, mx_scale_k, mx_scale_v = _to_native_mx_scales(
+                q_in,
+                k_in,
+                v_in,
+                layout=_LAYOUT_BSND,
+                page_table=None,
+                mx_scale_q=mx_scale_q,
+                mx_scale_k=mx_scale_k,
+                mx_scale_v=mx_scale_v,
+            )
 
     # FP8 still uses the host FlashDecode schedule for paged TND.
     fp8_decode = (
         q.dtype not in (torch.float16, torch.bfloat16)
+        and not native_mx
         and num_splits == 0
         and page_table is not None
         and cu_seqlens_q is not None
@@ -1750,7 +2081,7 @@ def flash_attn_with_kvcache(
         and max_seqlen_q <= 16
     )
     empty_query = cu_seqlens_q is not None and q.shape[0] == 0 and max_seqlen_q == 0
-    use_host_tiling = num_splits > 1 or fp8_decode or empty_query
+    use_host_tiling = num_splits > 1 or fp8_decode or empty_query or native_mx
     auto_kv_metadata = False
     if scheduler_metadata is None and not use_host_tiling:
         # Only caller-supplied metadata is unsupported for a masked non-paged cache.
@@ -1884,6 +2215,9 @@ def flash_attn_with_kvcache(
         attn_mask_packed_keep=attn_mask_packed_keep,
         use_mask_context=use_mask_context,
         auto_kv_metadata=auto_kv_metadata,
+        mx_scale_q=mx_scale_q,
+        mx_scale_k=mx_scale_k,
+        mx_scale_v=mx_scale_v,
     )
     return (out, softmax_lse) if return_softmax_lse else out
 
