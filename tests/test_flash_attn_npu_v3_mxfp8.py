@@ -53,6 +53,15 @@ pytestmark = pytest.mark.usefixtures("fp8_cpu_threads")
 
 SEEDS = (42, 123, 2026)
 
+BF16_QK_HEAD_DIM_ERROR = (
+    "FlashAttention supports q/k head dimensions in [1, 256] plus the exact D512 "
+    "profile (Dq=Dk=Dv=512)"
+)
+BF16_V_HEAD_DIM_ERROR = (
+    "FlashAttention supports value head dimensions in [1, 256] plus the exact D512 "
+    "profile (Dq=Dk=Dv=512)"
+)
+
 
 @pytest.fixture(scope="module")
 def device():
@@ -351,10 +360,9 @@ def test_native_mx_head_dims(device, dim, dim_v):
     assert_matches_golden(case, out, lse)
 
 
-@pytest.mark.parametrize("dim,dim_v", [(512, 512), (64, 512)])
-def test_native_mx_d512_profile(device, dim, dim_v):
+def test_native_mx_d512_profile(device):
     case = native_case(
-        q_lengths=(65,), k_lengths=(129,), q_heads=2, kv_heads=1, dim=dim, dim_v=dim_v, seed=42
+        q_lengths=(65,), k_lengths=(129,), q_heads=2, kv_heads=1, dim=512, dim_v=512, seed=42
     )
     out, lse = run_dense(case, device, backend="fa3")
     assert_matches_golden(case, out, lse)
@@ -951,6 +959,117 @@ def test_native_mx_paged_adapter_is_zero_copy(device):
     assert k_mx.stride() == k_cache.stride() and v_mx.stride() == v_cache.stride()
 
 
+@pytest.mark.parametrize("which", ["k", "v"])
+def test_native_mx_paged_overlapping_page_stride_rejected_like_bf16(device, which):
+    q, k_cache, v_cache, table, qs, ks, vs = _paged_inputs(device)
+    if which == "k":
+        k_bad = k_cache[:1].expand_as(k_cache)
+        v_bad = v_cache
+        expected = "paged key cache first-axis stride must not overlap physical pages"
+    else:
+        k_bad = k_cache
+        v_bad = v_cache[:1].expand_as(v_cache)
+        expected = "paged value cache first-axis stride must not overlap physical pages"
+    assert (k_bad if which == "k" else v_bad).stride(0) == 0
+    _assert_same_runtime_error(
+        lambda: _bf16_paged_call(device, q, k_bad, v_bad, table, preserve_strides=True),
+        lambda: _mx_paged_call(device, q, k_bad, v_bad, table, qs, ks, vs),
+        expected,
+    )
+    native = fa._to_native_mx_scales(
+        q,
+        k_cache,
+        v_cache,
+        layout=fa._LAYOUT_BSND,
+        page_table=table,
+        mx_scale_q=qs,
+        mx_scale_k=ks,
+        mx_scale_v=vs,
+    )
+    seqused = torch.full((1,), 129, dtype=torch.int32, device=device)
+    raw_exc = _capture_exception(
+        lambda: _raw_fwd(
+            device,
+            q,
+            k_bad,
+            v_bad,
+            page_table=table,
+            seqused_k=seqused,
+            mx_scale_q=native[0],
+            mx_scale_k=native[1],
+            mx_scale_v=native[2],
+        )
+    )
+    assert type(raw_exc) is RuntimeError and str(raw_exc) == expected
+
+
+def test_native_mx_paged_mixed_inner_layout_public_fallback_and_raw_reject(device):
+    case = native_case(q_lengths=(65,), k_lengths=(129,), q_heads=4, kv_heads=2, seed=42)
+    q = case["qkv"][0].to(device)
+    k_bbnd, v_bbnd, table, capacity = paged_cache(case, device, inner_layout="BBND")
+    _, v_bnbd, table_bnbd, capacity_bnbd = paged_cache(case, device, inner_layout="BNBD")
+    assert capacity == capacity_bnbd and torch.equal(table, table_bnbd)
+    qs, ks, vs = padded_scales(case, device, capacity)
+    _, k_mx, v_mx = fa._prepare_forward_qkv(
+        q, k_bbnd, v_bnbd, table, append_kv=False, native_mx=True
+    )
+    assert fa._paged_kv_inner_layout(k_mx) == "BBND"
+    assert fa._paged_kv_inner_layout(v_mx) == "BBND"
+    assert v_mx is not v_bnbd and v_mx.is_contiguous()
+    out, lse = _mx_paged_call(device, q, k_bbnd, v_bnbd, table, qs, ks, vs)
+    assert_matches_golden(case, out, lse)
+    expected = (
+        "paged key/value caches must use the same BBND or BNBD inner layout; "
+        "only dimension 0 may otherwise be non-contiguous"
+    )
+    native = fa._to_native_mx_scales(
+        q,
+        k_bbnd,
+        v_bbnd,
+        layout=fa._LAYOUT_BSND,
+        page_table=table,
+        mx_scale_q=qs,
+        mx_scale_k=ks,
+        mx_scale_v=vs,
+    )
+    seqused = torch.full((1,), 129, dtype=torch.int32, device=device)
+    raw_exc = _capture_exception(
+        lambda: _raw_fwd(
+            device,
+            q,
+            k_bbnd,
+            v_bnbd,
+            page_table=table,
+            seqused_k=seqused,
+            mx_scale_q=native[0],
+            mx_scale_k=native[1],
+            mx_scale_v=native[2],
+        )
+    )
+    assert type(raw_exc) is RuntimeError and str(raw_exc) == expected
+
+
+def test_native_mx_paged_unusual_inner_view_falls_back_to_contiguous(device):
+    case = native_case(q_lengths=(65,), k_lengths=(129,), q_heads=4, kv_heads=2, seed=42)
+    q = case["qkv"][0].to(device)
+    k_cache, v_cache, table, capacity = paged_cache(case, device, inner_layout="BBND")
+    blocks, page_size, kv_heads, dqk = k_cache.shape
+    padded = torch.zeros((blocks, page_size, kv_heads * 2, dqk), dtype=torch.uint8, device=device)
+    padded[:, :, :kv_heads, :] = k_cache.view(torch.uint8)
+    k_unusual = padded.view(torch.float8_e4m3fn)[:, :, :kv_heads, :]
+    assert fa._paged_kv_inner_layout(k_unusual) is None
+    assert k_unusual.stride(1) != kv_heads * dqk
+    qs, ks, vs = padded_scales(case, device, capacity)
+    _, k_mx, v_mx = fa._prepare_forward_qkv(
+        q, k_unusual, v_cache, table, append_kv=False, native_mx=True
+    )
+    assert k_mx.is_contiguous() and k_mx.data_ptr() != k_unusual.data_ptr()
+    assert k_mx.stride() == k_cache.stride()
+    assert v_mx is v_cache
+    out, lse = _mx_paged_call(device, q, k_unusual, v_cache, table, qs, ks, vs)
+    assert_matches_golden(case, out, lse)
+
+
 @pytest.mark.parametrize("inner_layout,page_size,page_stride", PAGED_CASES)
 def test_native_mx_paged_noncontiguous_views(device, inner_layout, page_size, page_stride):
     case = native_case(q_lengths=(65,), k_lengths=(257,), q_heads=4, kv_heads=2, seed=42)
@@ -1239,14 +1358,25 @@ def test_resolve_scales_rejections(device):
             scales=BlockScales(q=qs, k=ks, v=vs),
             q_descale=torch.ones((1, 2), dtype=torch.float32, device=device),
         )
+    with pytest.raises(ValueError) as excinfo:
+        flash_attn_func(q, k, v, scales=BlockScales(q=None, k=None, v=None))
+    assert type(excinfo.value) is ValueError
+    assert (
+        str(excinfo.value) == "MXFP8 requires all three tensors in scales.q, scales.k and scales.v"
+    )
 
 
-@pytest.mark.parametrize("missing", ["q", "k", "v"])
+@pytest.mark.parametrize("missing", ["q", "k", "v", "all"])
 def test_missing_scale_rejected(device, missing):
     _, q, k, v, qs, ks, vs = _forward_inputs(device)
     members = {"q": qs, "k": ks, "v": vs}
-    members[missing] = None
-    with pytest.raises(ValueError, match="all three tensors"):
+    if missing == "all":
+        members = {"q": None, "k": None, "v": None}
+    else:
+        members[missing] = None
+    with pytest.raises(
+        ValueError, match=r"MXFP8 requires all three tensors in scales\.q, scales\.k and scales\.v"
+    ):
         flash_attn_func(q, k, v, scales=BlockScales(**members), return_attn_probs=True)
 
 
@@ -1423,8 +1553,48 @@ def test_unsupported_head_dim_rejected(device):
     case = native_case(q_lengths=(65,), k_lengths=(129,), q_heads=2, kv_heads=1, dim=300, seed=42)
     q, k, v = (t.to(device) for t in case["qkv"])
     qs, ks, vs = public_scales(case, device)
-    with pytest.raises(ValueError, match="head dimension"):
+    with pytest.raises(RuntimeError) as excinfo:
         flash_attn_func(q, k, v, scales=BlockScales(q=qs, k=ks, v=vs), return_attn_probs=True)
+    assert type(excinfo.value) is RuntimeError
+    assert str(excinfo.value) == BF16_QK_HEAD_DIM_ERROR
+
+
+@pytest.mark.parametrize(
+    "dim,dim_v,expected",
+    [
+        (64, 512, BF16_V_HEAD_DIM_ERROR),
+        (256, 512, BF16_V_HEAD_DIM_ERROR),
+        (64, 300, BF16_V_HEAD_DIM_ERROR),
+        (512, 64, BF16_QK_HEAD_DIM_ERROR),
+        (512, 256, BF16_QK_HEAD_DIM_ERROR),
+        (512, 300, BF16_QK_HEAD_DIM_ERROR),
+        (257, 257, BF16_QK_HEAD_DIM_ERROR),
+        (300, 300, BF16_QK_HEAD_DIM_ERROR),
+        (257, 512, BF16_QK_HEAD_DIM_ERROR),
+    ],
+)
+def test_native_mx_rejects_asymmetric_and_midrange_d512_like_bf16(device, dim, dim_v, expected):
+    case = native_case(
+        q_lengths=(65,), k_lengths=(129,), q_heads=2, kv_heads=1, dim=dim, dim_v=dim_v, seed=42
+    )
+    q, k, v = (t.to(device) for t in case["qkv"])
+    qs, ks, vs = public_scales(case, device)
+    bf16_q, bf16_k, bf16_v = (t.to(torch.bfloat16) for t in (q, k, v))
+    bf16_exc = _capture_exception(
+        lambda: flash_attn_func(
+            bf16_q, bf16_k, bf16_v, softmax_scale=default_scale(case), return_attn_probs=True
+        )
+    )
+    assert type(bf16_exc) is RuntimeError and str(bf16_exc) == expected
+    mx_exc = _capture_exception(
+        lambda: flash_attn_func(
+            q, k, v, scales=BlockScales(q=qs, k=ks, v=vs), return_attn_probs=True
+        )
+    )
+    assert type(mx_exc) is RuntimeError and str(mx_exc) == expected
+    seqused = torch.full((1,), 129, dtype=torch.int32, device=device)
+    raw_exc = _capture_exception(lambda: _raw_fwd(device, q, k, v, seqused_k=seqused))
+    assert type(raw_exc) is RuntimeError and str(raw_exc) == expected
 
 
 def test_zero_batch_rejected(device):
@@ -1587,13 +1757,25 @@ def _mx_paged_call(device, q, k_cache, v_cache, table, qs, ks, vs, *, batch=None
     )
 
 
-def _bf16_paged_call(device, q, k_cache, v_cache, table, *, batch=None, kv_len=129):
+def _bf16_paged_call(
+    device, q, k_cache, v_cache, table, *, batch=None, kv_len=129, preserve_strides=False
+):
     if batch is None:
         batch = q.shape[0]
+    if preserve_strides:
+        k_bf16 = torch.empty_strided(
+            k_cache.shape, k_cache.stride(), dtype=torch.bfloat16, device=device
+        )
+        v_bf16 = torch.empty_strided(
+            v_cache.shape, v_cache.stride(), dtype=torch.bfloat16, device=device
+        )
+    else:
+        k_bf16 = torch.zeros_like(k_cache, dtype=torch.bfloat16)
+        v_bf16 = torch.zeros_like(v_cache, dtype=torch.bfloat16)
     return flash_attn_with_kvcache(
         torch.zeros_like(q, dtype=torch.bfloat16),
-        torch.zeros_like(k_cache, dtype=torch.bfloat16),
-        torch.zeros_like(v_cache, dtype=torch.bfloat16),
+        k_bf16,
+        v_bf16,
         cache_seqlens=torch.full((batch,), kv_len, dtype=torch.int32, device=device),
         page_table=table,
         return_softmax_lse=True,
@@ -1869,7 +2051,7 @@ def test_native_mx_rejects_paged_bnsd_internal_and_raw(device, page_table):
         assert type(raw_exc) is RuntimeError and str(raw_exc) == expected
 
 
-def test_public_kvcache_paged_bnsd_routed_through_internal_rejection(device):
+def test_public_paged_bnsd_layout_detects_as_bsnd(device):
     # The public API's _detect_layout treats any paged input as BSND, so the
     # exact paged+BNSD rejection is reachable through the internal op and raw host.
     case = native_case(q_lengths=(65,), k_lengths=(129,), q_heads=4, kv_heads=2, seed=42)

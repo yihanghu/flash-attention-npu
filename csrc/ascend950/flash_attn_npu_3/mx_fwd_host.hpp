@@ -275,7 +275,21 @@ mx_fwd_host(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, const
         pageBlock = k.size(1);
         numHeadsKv = k.size(2);
         TORCH_CHECK(v.size(0) == numBlocks && v.size(1) == pageBlock && v.size(2) == numHeadsKv,
-                    "paged key and value must share the page and head dimensions");
+                    "paged key/value caches must have matching page, page-size, and head dimensions");
+        // Same paged layout/stride contract as the BF16 FA3 host (mha_fwd.cpp).
+        const auto isBBND = [](const at::Tensor& t) {
+            return t.stride(1) == t.size(2) * t.size(3) && t.stride(2) == t.size(3) && t.stride(3) == 1;
+        };
+        const auto isBNBD = [](const at::Tensor& t) {
+            return t.stride(1) == t.size(3) && t.stride(2) == t.size(1) * t.size(3) && t.stride(3) == 1;
+        };
+        TORCH_CHECK((isBBND(k) && isBBND(v)) || (isBNBD(k) && isBNBD(v)),
+                    "paged key/value caches must use the same BBND or BNBD inner layout; "
+                    "only dimension 0 may otherwise be non-contiguous");
+        TORCH_CHECK(k.size(0) <= 1 || k.stride(0) >= k.size(1) * k.size(2) * k.size(3),
+                    "paged key cache first-axis stride must not overlap physical pages");
+        TORCH_CHECK(v.size(0) <= 1 || v.stride(0) >= v.size(1) * v.size(2) * v.size(3),
+                    "paged value cache first-axis stride must not overlap physical pages");
         TORCH_CHECK(!(pageBlock != 128 && pageBlock != 256 && pageBlock != 512 && pageBlock != 1024),
                     "FlashAttention only supports page_block_size dimension 128 or 256 or 512 or 1024");
         TORCH_CHECK(numBlocks > 0 && pageTable.size(1) > 0,
@@ -305,10 +319,12 @@ mx_fwd_host(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, const
                 "native MXFP8 (quantMode=2) requires positive batch and head counts");
     TORCH_CHECK(k.size(-1) == dqk, "query and key must have the same head dimension");
     TORCH_CHECK(numHeads % numHeadsKv == 0, "Number of heads in key/value must divide number of heads in query");
-    TORCH_CHECK((dqk >= 1 && dqk <= 256) || dqk == 512,
-                "native MXFP8 supports q/k head dimensions in [1, 256] plus exact D512, got ", dqk);
-    TORCH_CHECK((dv >= 1 && dv <= 256) || dv == 512,
-                "native MXFP8 supports value head dimensions in [1, 256] plus exact D512, got ", dv);
+    // Exact D512 profile (Dq=Dk=Dv=512), aligned with the BF16 FA3 host.
+    const bool d512Heads = (dqk == 512 && dv == 512);
+    TORCH_CHECK((dqk >= 1 && dqk <= 256) || d512Heads,
+                "FlashAttention supports q/k head dimensions in [1, 256] plus the exact D512 profile (Dq=Dk=Dv=512)");
+    TORCH_CHECK((dv >= 1 && dv <= 256) || d512Heads,
+                "FlashAttention supports value head dimensions in [1, 256] plus the exact D512 profile (Dq=Dk=Dv=512)");
     if (isTnd) {
         TORCH_CHECK(paged || q.size(0) > 0 || seqlenQ == 0, "total_q must be positive when max_seqlen_q is positive");
     }

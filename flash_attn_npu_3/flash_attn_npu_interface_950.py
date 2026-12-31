@@ -27,7 +27,6 @@ from flash_attn_npu_common.scales import (
     require_fp8_qkv as _require_fp8_qkv,
     require_inference_only as _require_inference_only,
     require_mx_scale_tensors as _require_mx_scale_tensors,
-    require_supported_head_dims as _require_supported_head_dims,
     scale_pairs as _scale_pairs,
     to_native_scale as _to_native_scale,
 )
@@ -275,14 +274,20 @@ def _prepare_forward_qkv(q, k, v, page_table, *, append_kv, native_mx=False):
     copy would lose the API's in-place cache update, so an unsupported cache
     view is rejected instead of copied.
 
-    ``native_mx`` selects the native MXFP8 host, which canonicalizes K/V itself
-    and reads paged caches through the logical ``[page, token, head, dim]``
-    view, so no forced contiguous copy is made here (design doc 10.2: paged
-    non-contiguous K/V views are accepted for MX only).
+    ``native_mx`` selects the native MXFP8 host, which accepts the same paged
+    BBND/BNBD zero-copy views as BF16 and falls back to packed BBND storage for
+    other paged views (design doc 3.3.3: paged non-contiguous K/V views are
+    accepted for MX only). Tensorwise FP8 keeps its packed BBND copy policy.
     """
     q = q.contiguous()
     if native_mx:
-        return q, k, v
+        if page_table is None:
+            return q, k.contiguous(), v.contiguous()
+        key_layout = _paged_kv_inner_layout(k)
+        value_layout = _paged_kv_inner_layout(v)
+        if key_layout is not None and key_layout == value_layout:
+            return q, k, v
+        return q, k.contiguous(), v.contiguous()
     # The FP8 kernel still uses packed page addressing.
     if page_table is None or q.dtype == torch.float8_e4m3fn:
         if append_kv and (not k.is_contiguous() or not v.is_contiguous()):
@@ -307,6 +312,21 @@ _MX_LAYOUT_NAMES = {
     _LAYOUT_BSND: "BSND",
     _LAYOUT_BNSD: "BNSD",
 }
+
+
+def _require_mx_fa3_head_dims(dqk, dv):
+    """BF16-aligned FA3 MXFP8 head-dim contract (exact D512 profile)."""
+    d512 = dqk == 512 and dv == 512
+    if not ((1 <= dqk <= 256) or d512):
+        raise RuntimeError(
+            "FlashAttention supports q/k head dimensions in [1, 256] plus the exact D512 "
+            "profile (Dq=Dk=Dv=512)"
+        )
+    if not ((1 <= dv <= 256) or d512):
+        raise RuntimeError(
+            "FlashAttention supports value head dimensions in [1, 256] plus the exact D512 "
+            "profile (Dq=Dk=Dv=512)"
+        )
 
 
 def _to_native_mx_scales(
@@ -360,7 +380,7 @@ def _to_native_mx_scales(
     _require_mx_scale_tensors((mx_scale_q, mx_scale_k, mx_scale_v), device=q.device)
     _require_inference_only(q, k, v, mx_scale_q, mx_scale_k, mx_scale_v)
     dqk, dv = q.shape[-1], v.shape[-1]
-    _require_supported_head_dims(dqk, dv)
+    _require_mx_fa3_head_dims(dqk, dv)
 
     kv_scale_layout = name
     v_pad_groups = True
@@ -452,6 +472,7 @@ def _resolve_scales(scales, q_descale, k_descale, v_descale):
         raise ValueError(
             "scales=BlockScales cannot be combined with non-empty q_descale/k_descale/v_descale"
         )
+    _require_mx_scale_tensors((scales.q, scales.k, scales.v))
     return None, None, None, scales.q, scales.k, scales.v
 
 
