@@ -588,10 +588,6 @@ def _flash_attn_forward_impl(
     if cu_seqlens_q is not None:
         _validate_varlen_query(q, cu_seqlens_q, max_seqlen_q=max_seqlen_q)
     if attn_mask is not None or attn_mask_packed_keep is not None:
-        if native_mx:
-            raise NotImplementedError(
-                "950 backend (v3) native MXFP8 Phase A does not support custom masks"
-            )
         validate_forward(
             q,
             attn_mask,
@@ -664,7 +660,11 @@ def _flash_attn_forward_impl(
             "mx_scale_v": mx_scale_v,
         }
     else:
-        fwd_kwargs = {}
+        fwd_kwargs = {
+            "mx_scale_q": mx_scale_q,
+            "mx_scale_k": mx_scale_k,
+            "mx_scale_v": mx_scale_v,
+        }
     out_t, softmax_lse = native_fwd(
         q,
         k,

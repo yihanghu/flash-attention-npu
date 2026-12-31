@@ -1515,11 +1515,11 @@ def test_public_forward_num_splits_behavior_non_mx_unchanged(device):
         )
 
 
-def test_internal_mx_custom_mask_rejected(device):
+def test_internal_mx_custom_mask_requires_tnd(device):
     case, q, k, v, qs, ks, vs = _forward_inputs(device)
     seqused = torch.tensor([129], dtype=torch.int32, device=device)
     scales = dict(mx_scale_q=qs, mx_scale_k=ks, mx_scale_v=vs)
-    with pytest.raises(NotImplementedError, match="does not support custom masks"):
+    with pytest.raises(RuntimeError, match="only supported with the TND"):
         _fa3_forward(
             q,
             k,
@@ -1531,7 +1531,7 @@ def test_internal_mx_custom_mask_rejected(device):
         )
 
 
-def test_kvcache_custom_mask_reaches_mx_rejection(device):
+def test_kvcache_custom_mask_mx_all_keep(device):
     case = tnd_case(q_lengths=(17, 33), k_lengths=(65, 129), q_heads=4, kv_heads=2, seed=42)
     q, k, v = (t.to(device) for t in case["qkv"])
     qs, ks, vs = public_scales(case, device)
@@ -1539,17 +1539,17 @@ def test_kvcache_custom_mask_reaches_mx_rejection(device):
     seqused = torch.tensor(case["k_lengths"], dtype=torch.int32, device=device)
     mask = torch.zeros((50, 129), dtype=torch.int8, device=device)
     with fa3_custom_mask(mask):
-        with pytest.raises(NotImplementedError, match="does not support custom masks"):
-            flash_attn_with_kvcache(
-                q,
-                k,
-                v,
-                cache_seqlens=seqused,
-                cu_seqlens_q=cu_q,
-                max_seqlen_q=case["kwargs"]["max_seqlen_q"],
-                scales=BlockScales(q=qs, k=ks, v=vs),
-                return_softmax_lse=True,
-            )
+        out, lse = flash_attn_with_kvcache(
+            q,
+            k,
+            v,
+            cache_seqlens=seqused,
+            cu_seqlens_q=cu_q,
+            max_seqlen_q=case["kwargs"]["max_seqlen_q"],
+            scales=BlockScales(q=qs, k=ks, v=vs),
+            return_softmax_lse=True,
+        )
+    assert_matches_golden(case, out, lse, mask_mod=None)
 
 
 def test_unsupported_head_dim_rejected(device):

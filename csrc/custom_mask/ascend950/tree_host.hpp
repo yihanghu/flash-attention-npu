@@ -3,6 +3,7 @@
 
 #include "../common/prepare.hpp"
 #include "../common/validation.hpp"
+#include "../../ascend950/flash_attn_npu_3/tree_mx_host.hpp"
 
 namespace fa3_mask {
 
@@ -29,7 +30,9 @@ inline std::vector<at::Tensor> TreeForward950(
     bool is_causal, int64_t window_size_left, int64_t window_size_right, int64_t attention_chunk, float softcap,
     bool is_rotary_interleaved, std::optional<at::Tensor> scheduler_metadata_, int64_t num_splits,
     std::optional<bool> pack_gqa_, int64_t sm_margin, bool return_softmax_lse, int64_t layout,
-    std::optional<at::Tensor> attn_mask_, std::optional<at::Tensor> attn_mask_packed_keep_, bool auto_kv_metadata)
+    std::optional<at::Tensor> attn_mask_, std::optional<at::Tensor> attn_mask_packed_keep_, bool auto_kv_metadata,
+    std::optional<at::Tensor> mx_scale_q_ = std::nullopt, std::optional<at::Tensor> mx_scale_k_ = std::nullopt,
+    std::optional<at::Tensor> mx_scale_v_ = std::nullopt)
 {
     TORCH_CHECK(attn_mask_.has_value() || attn_mask_packed_keep_.has_value(),
                 "tree_fwd requires attn_mask or attn_mask_packed_keep");
@@ -47,8 +50,37 @@ inline std::vector<at::Tensor> TreeForward950(
     auto q_dtype = q.dtype();
     const bool is_bf16 = (q_dtype == torch::kBFloat16);
     const bool is_fp16 = (q_dtype == torch::kFloat16);
-    const uint32_t quantMode = q_dtype == at::ScalarType::Float8_e4m3fn ? 1U : 0U;
-    TORCH_CHECK(is_bf16 || is_fp16 || quantMode == 1, "FlashAttention only supports FP16, BF16 and FP8_E4M3FN inputs");
+    const bool data_is_fp8 = (q_dtype == at::ScalarType::Float8_e4m3fn);
+    auto is_e8m0 = [](const std::optional<at::Tensor>& scale) {
+        return scale.has_value() &&
+               (scale->scalar_type() == at::kByte || scale->scalar_type() == at::ScalarType::Float8_e8m0fnu);
+    };
+    auto is_fp32 = [](const std::optional<at::Tensor>& scale) {
+        return scale.has_value() && scale->scalar_type() == at::kFloat;
+    };
+    const bool any_mx_slot = mx_scale_q_.has_value() || mx_scale_k_.has_value() || mx_scale_v_.has_value();
+    const bool mx_on_descale_slot = is_e8m0(q_descale_) || is_e8m0(k_descale_) || is_e8m0(v_descale_);
+    const bool has_fp32_descale = is_fp32(q_descale_) || is_fp32(k_descale_) || is_fp32(v_descale_);
+    const bool any_descale = q_descale_.has_value() || k_descale_.has_value() || v_descale_.has_value();
+    const bool mx_mode = any_mx_slot || mx_on_descale_slot;
+    const uint32_t quantMode = mx_mode ? 2U : (data_is_fp8 ? 1U : 0U);
+    TORCH_CHECK(is_bf16 || is_fp16 || data_is_fp8, "FlashAttention only supports FP16, BF16 and FP8_E4M3FN inputs");
+    TORCH_CHECK(!has_fp32_descale || data_is_fp8, "descales are only supported for FP8_E4M3FN inputs");
+    TORCH_CHECK(!any_descale || data_is_fp8 || mx_mode, "descales are only supported for FP8_E4M3FN inputs");
+    TORCH_CHECK(!mx_mode || data_is_fp8, "native MXFP8 (quantMode=2) requires Float8_e4m3fn query/key/value data");
+    TORCH_CHECK(!(mx_mode && has_fp32_descale),
+                "native MXFP8 E8M0 block scales and tensorwise FP32 descales are mutually exclusive");
+    TORCH_CHECK(!(any_mx_slot && mx_on_descale_slot),
+                "pass native MXFP8 block scales either on mx_scale_q/k/v or on the descale slots, not both");
+    for (const auto& [scale, name] : {std::pair{&mx_scale_q_, "mx_scale_q"}, std::pair{&mx_scale_k_, "mx_scale_k"},
+                                      std::pair{&mx_scale_v_, "mx_scale_v"}}) {
+        if (!scale->has_value()) {
+            continue;
+        }
+        TORCH_CHECK((*scale)->device() == q.device(), name, " must be on the query NPU device");
+        TORCH_CHECK((*scale)->is_contiguous(), name, " must be contiguous");
+        TORCH_CHECK(is_e8m0(*scale), name, " must hold E8M0 bytes (torch.uint8 or torch.float8_e8m0fnu)");
+    }
     TORCH_CHECK(q.device().type() == at::kPrivateUse1, "query must be on NPU");
     TORCH_CHECK(k.device() == q.device() && v.device() == q.device(),
                 "query, key and value must be on the same NPU device");
@@ -66,8 +98,6 @@ inline std::vector<at::Tensor> TreeForward950(
     TORCH_CHECK(!leftpad_k_.has_value(), "950 backend (v3) does not support leftpad_k");
     TORCH_CHECK(!rotary_cos_.has_value() && !rotary_sin_.has_value() && !seqlens_rotary_.has_value(),
                 "950 backend (v3) does not support rotary embedding");
-    TORCH_CHECK(quantMode == 1 || (!q_descale_ && !k_descale_ && !v_descale_),
-                "descales are only supported for FP8_E4M3FN inputs");
     TORCH_CHECK(attention_chunk == 0, "950 backend (v3) does not support attention_chunk");
     TORCH_CHECK(num_splits >= 0 && num_splits <= static_cast<int64_t>(blockDim),
                 "950 backend (v3) requires num_splits in [0, ", blockDim, "]");
@@ -239,7 +269,7 @@ inline std::vector<at::Tensor> TreeForward950(
         TORCH_CHECK(page_table.size(0) == batch_size, "page_table batch dimension must match query batch size");
     }
 
-    TORCH_CHECK(quantMode == 0 || (head_size_q == 128 && head_size_v == 128),
+    TORCH_CHECK(quantMode != 1 || (head_size_q == 128 && head_size_v == 128),
                 "950 V3 FP8 requires Q/K/V head dimensions of 128");
     GM_ADDR qDescale = nullptr;
     GM_ADDR kDescale = nullptr;
@@ -254,17 +284,19 @@ inline std::vector<at::Tensor> TreeForward950(
         TORCH_CHECK(scale->is_contiguous(), "descale must be contiguous");
         ptr = static_cast<uint8_t*>(scale->data_ptr());
     };
-    set_descale(q_descale_, qDescale);
-    set_descale(k_descale_, kDescale);
-    set_descale(v_descale_, vDescale);
+    if (!mx_mode) {
+        set_descale(q_descale_, qDescale);
+        set_descale(k_descale_, kDescale);
+        set_descale(v_descale_, vDescale);
+    }
 
     PreparedMask tree =
         Prepare950(q, attn_mask_, attn_mask_packed_keep_,
                    {layout, is_varlen_q, paged_KV, is_varlen_kv, scheduler_metadata_.has_value() && !auto_kv_metadata,
                     k_new_.has_value() || v_new_.has_value(), is_causal, window_size_left, window_size_right},
-                   quantMode != 0, d512_heads);
+                   quantMode == 1, d512_heads);
 
-    const auto out_dtype = quantMode == 1 ? at::kBFloat16 : q.scalar_type();
+    const auto out_dtype = quantMode != 0 ? at::kBFloat16 : q.scalar_type();
 
     std::vector<int64_t> output_sizes(q.sizes().begin(), q.sizes().end());
     output_sizes.back() = head_size_v;
@@ -284,6 +316,19 @@ inline std::vector<at::Tensor> TreeForward950(
         auto lse = at::empty(return_softmax_lse ? std::vector<int64_t>{num_heads, 0} : std::vector<int64_t>{0},
                              q.options().dtype(at::kFloat));
         return {out, lse};
+    }
+
+    if (mx_mode) {
+        const auto& mxScaleQ = mx_scale_q_.has_value() ? mx_scale_q_ : q_descale_;
+        const auto& mxScaleK = mx_scale_k_.has_value() ? mx_scale_k_ : k_descale_;
+        const auto& mxScaleV = mx_scale_v_.has_value() ? mx_scale_v_ : v_descale_;
+        TORCH_CHECK(mxScaleQ.has_value() && mxScaleK.has_value() && mxScaleV.has_value(),
+                    "native MXFP8 (quantMode=2) requires all three E8M0 block-scale tensors (query, key and value)");
+        return FaMxFwd::tree_mx_fwd_host(q, k, v, out_, cu_seqlens_q_, cu_seqlens_k_, seqused_q_, seqused_k_,
+                                         max_seqlen_q_, max_seqlen_k_, page_table_, softmax_scale_, is_causal,
+                                         window_size_left, window_size_right, softcap, num_splits, return_softmax_lse,
+                                         scheduler_metadata_, layout, false, mxScaleQ.value(), mxScaleK.value(),
+                                         mxScaleV.value(), tree);
     }
 
     // ============================================================

@@ -54,7 +54,8 @@ def fa3_custom_mask(mask):
     Each row must cover the live KV length, including on graph replay. Eager
     calls reject short masks. A replay with insufficient coverage returns NaN
     for the call's output and LSE. Update lengths within the captured bounds.
-    Fully blocked rows return mean(V) over live tokens, including with Split-KV.
+    Fully blocked rows return mean(V) over live tokens for BF16/FP16 inputs.
+    Native MXFP8 inputs return output 0 and LSE +inf for fully blocked rows.
 
     For a non-paged KV cache, omit ``scheduler_metadata`` when calling
     ``flash_attn_with_kvcache`` with a custom mask.

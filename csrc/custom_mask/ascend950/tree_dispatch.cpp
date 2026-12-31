@@ -3,6 +3,8 @@
 #include "../../ascend950/flash_attn_npu_3/fwd_dispatch.hpp"
 #include "../common/tree_launch.hpp"
 #include "tree_kernel.hpp"
+#include "tree_mx_kernel.hpp"
+#include "../common/tree_mx_launch.hpp"
 #include "../common/width_kernel.hpp"
 
 namespace fa3_mask {
@@ -61,6 +63,12 @@ void launch_tree_fwd(const FwdLaunchArgs& a, const TreeArgs& t)
     } else {
         LaunchCache<half>(a, t);
     }
+}
+
+void launch_tree_mxfwd(const FwdLaunchArgs& a, const FaMxFwd::MxFwdArgs& mx, const TreeMxMaskArgs& t)
+{
+    FaMxFwd::TreeMxFwd<<<mx.blockDim, nullptr, a.stream>>>(mx, t.mask, t.packed, t.maskStride, t.packedStride,
+                                                           t.maskRows);
 }
 
 } // namespace fa3_mask
