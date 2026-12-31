@@ -121,6 +121,10 @@ struct MxFwdArgs {
     // ── FlashDecode partial layout: 0 = dense [splits, B, H, S, dv], 1 = TND
     //    head-major token contiguous [splits, H, total_q, dv] ──
     uint32_t partialLayout{0};
+    // ── GQA decode / FlashDecode head fusion: one task owns headFusion
+    //    consecutive query heads of one KV head and packs their maxQSeqlen
+    //    rows (hl * maxQSeqlen + token) into a single qTile. 1 disables ──
+    uint32_t headFusion{1};
 };
 
 // Cross-frontend ABI guard: the host TU fills this struct and the ASC TU reads
@@ -171,6 +175,7 @@ static_assert(offsetof(MxFwdArgs, partialOSeqStride) == 212, "cross-frontend lau
 static_assert(offsetof(MxFwdArgs, partialLseHeadStride) == 216, "cross-frontend launch ABI");
 static_assert(offsetof(MxFwdArgs, kvTilesPerSplit) == 220, "cross-frontend launch ABI");
 static_assert(offsetof(MxFwdArgs, partialLayout) == 224, "cross-frontend launch ABI");
+static_assert(offsetof(MxFwdArgs, headFusion) == 228, "cross-frontend launch ABI");
 static_assert(sizeof(MxFwdArgs) == 232, "cross-frontend launch ABI");
 
 // Defined in the ASC translation unit (mx_fwd_kernel.cpp); the host TU must not

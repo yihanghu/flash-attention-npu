@@ -323,7 +323,15 @@ def canonicalize_scale(scale):
     """
     if not isinstance(scale, torch.Tensor):
         raise TypeError("MXFP8 dequant scales must be tensors")
-    scale = scale.view(torch.uint8).contiguous()
+    # Fast path for already-canonical uint8 storage: avoid two no-op dispatch
+    # calls per scale on every forward (the common native MX caller shape).
+    if scale.dtype == torch.uint8:
+        if not scale.is_contiguous():
+            scale = scale.contiguous()
+    else:
+        scale = scale.view(torch.uint8)
+        if not scale.is_contiguous():
+            scale = scale.contiguous()
     if scale.numel() and scale.data_ptr() % 16:
         scale = scale.clone(memory_format=torch.contiguous_format)
     return scale
@@ -354,7 +362,9 @@ def to_native_scale(scale, *, layout, role):
     # View as uint8 before the layout copy: NPU has no float8_e8m0fnu copy
     # (AICPU Transpose rejects the dtype), while a byte view moves the exact
     # same bytes through the supported uint8 kernel.
-    return scale.view(torch.uint8).permute(0, 2, 1, *range(3, scale.dim())).contiguous()
+    if scale.dtype != torch.uint8:
+        scale = scale.view(torch.uint8)
+    return scale.permute(0, 2, 1, *range(3, scale.dim())).contiguous()
 
 
 def to_native_block_scales(scales, *, layout, v_head_dim=None):

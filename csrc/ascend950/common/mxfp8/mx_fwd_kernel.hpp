@@ -225,6 +225,7 @@ __aicore__ inline void MxFwdBody(const MxFwdArgs& a)
     const uint32_t maxKvSeqlen = a.maxKvSeqlen;
     const uint32_t kvTilesPerSplit = a.kvTilesPerSplit;
     const uint32_t partialLayout = a.partialLayout;
+    const uint32_t headFusion = a.headFusion;
 
     ASCENDC_ASSERT((qRows % 32U == 0U), { KERNEL_LOG(KERNEL_ERROR, "qTile must be a multiple of 32"); });
     ASCENDC_ASSERT((kvTile % 64U == 0U), { KERNEL_LOG(KERNEL_ERROR, "kvTile must be 64-aligned for MX"); });
@@ -239,12 +240,21 @@ __aicore__ inline void MxFwdBody(const MxFwdArgs& a)
     ASCENDC_ASSERT((qSeqPad % qRows == 0U && kvSeqPad % kvTile == 0U),
                    { KERNEL_LOG(KERNEL_ERROR, "padded sequence lengths must be whole tiles"); });
     ASCENDC_ASSERT((numSplits >= 1U), { KERNEL_LOG(KERNEL_ERROR, "numSplits must be at least 1"); });
+    ASCENDC_ASSERT((headFusion >= 1U && numHeads % headFusion == 0U),
+                   { KERNEL_LOG(KERNEL_ERROR, "headFusion must divide the query head count"); });
 
     // ── schedule ──
-    const uint32_t qTilesPerBatch = (maxQSeqlen + qRows - 1U) / qRows;
-    const uint32_t tasksPerBatchHead = qTilesPerBatch * numSplits;
-    const uint32_t totalTasks = batch * numHeads * tasksPerBatchHead;
     const uint32_t gqaGroup = numHeads / numHeadsKv;
+    ASCENDC_ASSERT((headFusion == 1U || headFusion == gqaGroup),
+                   { KERNEL_LOG(KERNEL_ERROR, "headFusion must be 1 or the full GQA group"); });
+    ASCENDC_ASSERT((headFusion == 1U || (maxQSeqlen > 0U && headFusion * maxQSeqlen <= qRows)),
+                   { KERNEL_LOG(KERNEL_ERROR, "fused heads must pack into one qTile"); });
+    const uint32_t taskHeads = numHeads / headFusion;
+    const uint32_t qTilesPerBatch = (maxQSeqlen + qRows - 1U) / qRows;
+    ASCENDC_ASSERT((headFusion == 1U || qTilesPerBatch == 1U),
+                   { KERNEL_LOG(KERNEL_ERROR, "fused heads require a single qTile per batch"); });
+    const uint32_t tasksPerBatchHead = qTilesPerBatch * numSplits;
+    const uint32_t totalTasks = batch * taskHeads * tasksPerBatchHead;
 
     // Each task walks the exact tile count of its own batch (read from the
     // per-batch device metadata), split evenly over the task's splits. An empty
@@ -324,13 +334,13 @@ __aicore__ inline void MxFwdBody(const MxFwdArgs& a)
     auto readbackUb = resource.ubBuf.template GetBufferByByte<uint8_t>(ubPlan.readback);
 
     for (uint32_t task = coreIdx; task < totalTasks; task += blockNum) {
-        const MxTaskCoord tc = MxDecodeTask(task, qTilesPerBatch, numHeads, numSplits);
+        const MxTaskCoord tc = MxDecodeTask(task, qTilesPerBatch, taskHeads, numSplits);
         const uint32_t b = tc.b;
         const uint32_t h = tc.h;
         const uint32_t qTileIdx = tc.qTileIdx;
         const uint32_t split = tc.split;
-        const uint32_t bh = b * numHeads + h;
-        const uint32_t hkv = h / gqaGroup;
+        const uint32_t bh = b * taskHeads + h;
+        const uint32_t hkv = (headFusion > 1U) ? h : (h / gqaGroup);
 
         // Per-batch exact KV tile count; both halves of the block read the same
         // metadata, so they agree on the split intervals.
@@ -422,9 +432,9 @@ __aicore__ inline void MxFwdBody(const MxFwdArgs& a)
                     gKScale.SetGlobalBuffer(
                         reinterpret_cast<__gm__ ElementScale*>(a.kScaleAddr + kvRowBase * kScaleRowStride));
                     gV.SetGlobalBuffer(reinterpret_cast<__gm__ ElementData*>(a.vAddr + kvRowBase * dvPad));
-                    gVScale.SetGlobalBuffer(reinterpret_cast<__gm__ ElementScale*>(
-                        a.vScaleAddr + kvPlaneBase * vScalePlaneBytes +
-                        static_cast<uint64_t>(tNext) * vScaleTileBytes));
+                    gVScale.SetGlobalBuffer(
+                        reinterpret_cast<__gm__ ElementScale*>(a.vScaleAddr + kvPlaneBase * vScalePlaneBytes +
+                                                               static_cast<uint64_t>(tNext) * vScaleTileBytes));
                     const uint32_t kDataOff = fa950_mx_plan::KDataOffset(l1Plan, nextKvStage);
                     const uint32_t kScaleOff = fa950_mx_plan::KScaleOffset(l1Plan, nextKvStage);
                     const uint32_t vDataOff = fa950_mx_plan::VDataOffset(l1Plan, nextKvStage);
@@ -432,8 +442,7 @@ __aicore__ inline void MxFwdBody(const MxFwdArgs& a)
                     const auto sFlag = static_cast<Catlass::Arch::FlagID>(fa950_mx_plan::SFlagId(nextSStage));
                     qk.LoadKPipe(gK, gKScale, kDataOff, kScaleOff, nextKvStage);
                     pv.LoadVPipe(gV, gVScale, vDataOff, vScaleOff, nextKvStage);
-                    qk.ComputeQKPipe(kDataOff, kScaleOff, ubPlan.s + nextSStage * ubPlan.sBytes, sFlag,
-                                     nextKvStage);
+                    qk.ComputeQKPipe(kDataOff, kScaleOff, ubPlan.s + nextSStage * ubPlan.sBytes, sFlag, nextKvStage);
                 }
 
                 const uint32_t kvStage = exec % fa950_mx_plan::KV_L1_BUF_NUM;
@@ -537,12 +546,12 @@ __aicore__ inline void MxFwdBody(const MxFwdArgs& a)
     auto readbackUb = resource.ubBuf.template GetBufferByByte<uint8_t>(ubPlan.readback);
 
     for (uint32_t task = coreIdx; task < totalTasks; task += blockNum) {
-        const MxTaskCoord tc = MxDecodeTask(task, qTilesPerBatch, numHeads, numSplits);
+        const MxTaskCoord tc = MxDecodeTask(task, qTilesPerBatch, taskHeads, numSplits);
         const uint32_t b = tc.b;
         const uint32_t h = tc.h;
         const uint32_t qTileIdx = tc.qTileIdx;
         const uint32_t split = tc.split;
-        const uint32_t bh = b * numHeads + h;
+        const uint32_t hStart = h * headFusion;
 
         // Per-batch metadata, read once per task. Both halves of the block read
         // the same buffer, so they always agree on the task geometry.
@@ -558,7 +567,7 @@ __aicore__ inline void MxFwdBody(const MxFwdArgs& a)
 
         // Only the online state is reset; the flags are left exactly as the
         // previous task's last tile left them.
-        softmax.ResetState(qRowStart, qLen);
+        softmax.ResetState(qRowStart, qLen, headFusion, maxQSeqlen);
 
         uint32_t exec = 0U;
         for (uint32_t t = tileStart; t < tileEnd; ++t) {
@@ -596,7 +605,21 @@ __aicore__ inline void MxFwdBody(const MxFwdArgs& a)
         // additionally clamps by qLen so a TND batch can never clobber its
         // neighbour's rows.
         uint32_t rowsInTile;
-        if (a.flashDecode != 0U && partialLayout == 0U) {
+        if (headFusion > 1U) {
+            // Fused GQA heads pack headFusion heads of qLen rows into this tile.
+            // Dense FlashDecode writes every row of maxQSeqlen per head; direct
+            // and TND partials write only the used rows of this batch.
+            const uint32_t perHead = (a.flashDecode != 0U && partialLayout == 0U) ? maxQSeqlen : qLen;
+            rowsInTile = headFusion * perHead;
+            if (rowsInTile > qRows) {
+                rowsInTile = qRows;
+            }
+            if (qRowStart >= rowsInTile) {
+                rowsInTile = 0U;
+            } else {
+                rowsInTile -= qRowStart;
+            }
+        } else if (a.flashDecode != 0U && partialLayout == 0U) {
             rowsInTile = (maxQSeqlen - qRowStart < qRows) ? (maxQSeqlen - qRowStart) : qRows;
         } else {
             // Both the direct path and the TND FlashDecode partials are laid out
@@ -609,7 +632,43 @@ __aicore__ inline void MxFwdBody(const MxFwdArgs& a)
 
         MxStoreTarget target{};
         target.nrows = nrows;
-        if (a.flashDecode != 0U) {
+        if (headFusion > 1U) {
+            target.headFusion = headFusion;
+            target.rowsPerHead = maxQSeqlen;
+            target.rowBase = rowBase;
+            if (a.flashDecode != 0U) {
+                uint64_t splitHead = 0U;
+                if (partialLayout != 0U) {
+                    // TND head-major partials [splits, numHeads, total_q, dv] /
+                    // [splits, numHeads, total_q]: base at token 0 of head hStart.
+                    splitHead = static_cast<uint64_t>(split) * numHeads + hStart;
+                    target.outRowBase = splitHead * a.partialOHeadStride + lseTokBase * a.partialOSeqStride;
+                    target.lseRowBase = splitHead * a.partialLseHeadStride + lseTokBase;
+                } else {
+                    splitHead = (static_cast<uint64_t>(split) * batch + b) * numHeads + hStart;
+                    target.outRowBase = splitHead * a.partialOHeadStride;
+                    target.lseRowBase = splitHead * a.partialLseHeadStride;
+                }
+                target.outHeadStride = a.partialOHeadStride;
+                target.outSeqStride = a.partialOSeqStride;
+                target.lseHeadStride = a.partialLseHeadStride;
+                target.writeLse = 1U;
+                MxSoftmaxTask storeTask{};
+                storeTask.qRowStart = qRowStart;
+                storeTask.kvColStart = 0U;
+                storeTask.qLen = qLen;
+                storeTask.kvLen = kvLen;
+                softmax.StorePartialFp32(target, storeTask, gPartialO, gPartialLse);
+            } else {
+                target.outRowBase = outTokBase + static_cast<uint64_t>(hStart) * a.outHeadStride;
+                target.outHeadStride = a.outHeadStride;
+                target.outSeqStride = a.outSeqStride;
+                target.lseRowBase = lseTokBase + static_cast<uint64_t>(hStart) * a.lseHeadStride;
+                target.lseHeadStride = a.lseHeadStride;
+                target.writeLse = a.returnLse;
+                softmax.StoreBf16(target, gOut, gLse);
+            }
+        } else if (a.flashDecode != 0U) {
             uint64_t splitHead = 0U;
             uint64_t tokenRow = qRowStart + rowBase;
             if (partialLayout != 0U) {

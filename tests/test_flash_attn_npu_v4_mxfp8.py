@@ -2752,23 +2752,23 @@ def _mx_cube_core_num():
 
 
 def test_native_mx_flashdecode_auto_explicit_and_determinism(device):
-    core_num = _mx_cube_core_num()
     case = native_case(q_lengths=(16,), k_lengths=(2048,), q_heads=8, kv_heads=2, seed=42)
     out_auto, lse_auto = run_dense(case, device, num_splits=0)
+    out_auto2, lse_auto2 = run_dense(case, device, num_splits=0)
     out_e1, lse_e1 = run_dense(case, device, num_splits=1)
     out_e2, lse_e2 = run_dense(case, device, num_splits=2)
     out_e2b, lse_e2b = run_dense(case, device, num_splits=2)
     out_e3, lse_e3 = run_dense(case, device, num_splits=3)
     torch.npu.synchronize()
-    if core_num >= 32:
-        assert torch.equal(out_auto, out_e2)
-        assert torch.equal(lse_auto, lse_e2)
-    else:
-        assert torch.equal(out_auto, out_e1)
-        assert torch.equal(lse_auto, lse_e1)
+    # Auto split count depends on the base task count, which GQA head fusion
+    # reduces; assert auto determinism and golden correctness rather than
+    # pinning it to one explicit split.
+    assert torch.equal(out_auto, out_auto2)
+    assert torch.equal(lse_auto, lse_auto2)
     assert torch.equal(out_e2, out_e2b)
     assert torch.equal(lse_e2, lse_e2b)
     assert_matches_golden(case, out_auto, lse_auto)
+    assert_matches_golden(case, out_e1, lse_e1)
     assert_matches_golden(case, out_e3, lse_e3)
 
     q, k, v = (t.to(device) for t in case["qkv"])
