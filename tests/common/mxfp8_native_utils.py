@@ -87,18 +87,46 @@ def _as_bytes(tensor):
     return tensor.view(torch.uint8) if tensor.dtype == torch.float8_e4m3fn else tensor
 
 
-def run_dense(case, device, *, bnsd_storage=False, **options):
+def _backend(backend):
+    if backend == "fa4":
+        import flash_attn_npu_4 as pkg
+    elif backend == "fa3":
+        import flash_attn_npu_3 as pkg
+    else:
+        raise ValueError(f"unknown backend {backend!r}")
+    return pkg
+
+
+def _pop_return_lse(options, default=True):
+    value = options.pop("return_lse", options.pop("return_attn_probs", default))
+    options.pop("return_attn_probs", None)
+    return value
+
+
+def run_dense(case, device, *, bnsd_storage=False, backend="fa4", **options):
     """Run the public dense route; ``bnsd_storage`` packs the operands as BNSD."""
-    from flash_attn_npu_4 import flash_attn_func
+    pkg = _backend(backend)
 
     q, k, v = (t.to(device) for t in case["qkv"])
     if bnsd_storage:
         # BNSD-packed storage exposed through the caller's logical BSND shape.
         q, k, v = (t.transpose(1, 2).contiguous().transpose(1, 2) for t in (q, k, v))
     qs, ks, vs = public_scales(case, device)
+    if backend == "fa3":
+        return_lse = _pop_return_lse(options)
+        options.setdefault("softmax_scale", default_scale(case))
+        result = pkg.flash_attn_func(
+            q,
+            k,
+            v,
+            scales=pkg.BlockScales(q=qs, k=ks, v=vs),
+            return_attn_probs=return_lse,
+            **options,
+        )
+        return result
     options.setdefault("return_lse", True)
     options.setdefault("softmax_scale", default_scale(case))
-    out, lse = flash_attn_func(q, k, v, mx_scale_q=qs, mx_scale_k=ks, mx_scale_v=vs, **options)
+    out, lse = pkg.flash_attn_func(q, k, v, mx_scale_q=qs, mx_scale_k=ks, mx_scale_v=vs, **options)
     return out, lse
 
 
@@ -180,9 +208,18 @@ def padded_scales(case, device, capacity):
     return tuple(scale.to(device) for scale in (qs, ks, vs))
 
 
-def run_paged(case, device, *, page_size=128, inner_layout="BBND", page_stride=1, **options):
+def run_paged(
+    case,
+    device,
+    *,
+    page_size=128,
+    inner_layout="BBND",
+    page_stride=1,
+    backend="fa4",
+    **options,
+):
     """Run the paged route on a cache holding exactly the dense case's tokens."""
-    from flash_attn_npu_4 import flash_attn_varlen_func
+    pkg = _backend(backend)
 
     q = case["qkv"][0].to(device)
     k_cache, v_cache, page_table, capacity = paged_cache(
@@ -191,9 +228,23 @@ def run_paged(case, device, *, page_size=128, inner_layout="BBND", page_stride=1
     qs, ks, vs = padded_scales(case, device, capacity)
     batch = q.shape[0]
     kv_len = case["k_lengths"][0]
+    if backend == "fa3":
+        return_lse = _pop_return_lse(options)
+        options.setdefault("softmax_scale", default_scale(case))
+        result = pkg.flash_attn_with_kvcache(
+            q,
+            k_cache,
+            v_cache,
+            cache_seqlens=torch.full((batch,), kv_len, dtype=torch.int32, device=device),
+            page_table=page_table,
+            scales=pkg.BlockScales(q=qs, k=ks, v=vs),
+            return_softmax_lse=return_lse,
+            **options,
+        )
+        return result
     options.setdefault("return_lse", True)
     options.setdefault("softmax_scale", default_scale(case))
-    out, lse = flash_attn_varlen_func(
+    out, lse = pkg.flash_attn_varlen_func(
         q,
         k_cache,
         v_cache,
@@ -230,10 +281,11 @@ def run_tnd(
     seqused_k=None,
     max_seqlen_q=None,
     max_seqlen_k=None,
+    backend="fa4",
     **options,
 ):
     """Run a packed ``TND`` case through the native MX varlen route."""
-    from flash_attn_npu_4 import flash_attn_varlen_func
+    pkg = _backend(backend)
 
     q_t, k, v = (t.to(device) for t in case["qkv"])
     qs, ks, vs = public_scales(case, device)
@@ -242,26 +294,49 @@ def run_tnd(
     if q_scale is not None:
         qs = q_scale.to(device)
     cu_q = case["kwargs"]["cu_seqlens_q"].to(device) if cu_seqlens_q is None else cu_seqlens_q
-    kwargs = {}
-    if cu_seqlens_k:
-        kwargs["cu_seqlens_k"] = case["kwargs"]["cu_seqlens_k"].to(device)
+    cu_k = case["kwargs"]["cu_seqlens_k"].to(device) if cu_seqlens_k else None
     if seqused_k is not None:
-        kwargs["seqused_k"] = seqused_k
+        used_k = seqused_k
     elif not cu_seqlens_k:
-        kwargs["seqused_k"] = torch.tensor(
-            list(case["k_lengths"]), dtype=torch.int32, device=device
+        used_k = torch.tensor(list(case["k_lengths"]), dtype=torch.int32, device=device)
+    else:
+        used_k = None
+    max_q = case["kwargs"]["max_seqlen_q"] if max_seqlen_q is None else max_seqlen_q
+    max_k = case["kwargs"]["max_seqlen_k"] if max_seqlen_k is None else max_seqlen_k
+    if backend == "fa3":
+        return_lse = _pop_return_lse(options)
+        options.setdefault("softmax_scale", default_scale(case))
+        result = pkg.flash_attn_varlen_func(
+            q_t,
+            k,
+            v,
+            cu_seqlens_q=cu_q,
+            cu_seqlens_k=cu_k,
+            max_seqlen_q=max_q,
+            max_seqlen_k=max_k,
+            seqused_q=seqused_q,
+            seqused_k=used_k,
+            scales=pkg.BlockScales(q=qs, k=ks, v=vs),
+            return_attn_probs=return_lse,
+            **options,
         )
+        return result
+    kwargs = {}
+    if cu_k is not None:
+        kwargs["cu_seqlens_k"] = cu_k
+    if used_k is not None:
+        kwargs["seqused_k"] = used_k
     if seqused_q is not None:
         kwargs["seqused_q"] = seqused_q
     options.setdefault("return_lse", True)
     options.setdefault("softmax_scale", default_scale(case))
-    out_or_tuple = flash_attn_varlen_func(
+    out_or_tuple = pkg.flash_attn_varlen_func(
         q_t,
         k,
         v,
         cu_seqlens_q=cu_q,
-        max_seqlen_q=(case["kwargs"]["max_seqlen_q"] if max_seqlen_q is None else max_seqlen_q),
-        max_seqlen_k=(case["kwargs"]["max_seqlen_k"] if max_seqlen_k is None else max_seqlen_k),
+        max_seqlen_q=max_q,
+        max_seqlen_k=max_k,
         mx_scale_q=qs,
         mx_scale_k=ks,
         mx_scale_v=vs,
@@ -431,16 +506,41 @@ def tnd_paged_cache(case, device, *, page_size=128, inner_layout="BBND", page_st
     )
 
 
-def run_tnd_paged(case, device, *, page_size=128, inner_layout="BBND", page_stride=1, **options):
+def run_tnd_paged(
+    case,
+    device,
+    *,
+    page_size=128,
+    inner_layout="BBND",
+    page_stride=1,
+    backend="fa4",
+    **options,
+):
     """Run a packed ``TND`` case through the native MX paged route."""
-    from flash_attn_npu_4 import flash_attn_varlen_func
+    pkg = _backend(backend)
 
     q, k_cache, v_cache, table, qs, ks, vs, seqused_k = tnd_paged_cache(
         case, device, page_size=page_size, inner_layout=inner_layout, page_stride=page_stride
     )
+    if backend == "fa3":
+        return_lse = _pop_return_lse(options)
+        options.setdefault("softmax_scale", default_scale(case))
+        result = pkg.flash_attn_with_kvcache(
+            q,
+            k_cache,
+            v_cache,
+            cache_seqlens=seqused_k,
+            page_table=table,
+            cu_seqlens_q=case["kwargs"]["cu_seqlens_q"].to(device),
+            max_seqlen_q=case["kwargs"]["max_seqlen_q"],
+            scales=pkg.BlockScales(q=qs, k=ks, v=vs),
+            return_softmax_lse=return_lse,
+            **options,
+        )
+        return result
     options.setdefault("return_lse", True)
     options.setdefault("softmax_scale", default_scale(case))
-    return flash_attn_varlen_func(
+    return pkg.flash_attn_varlen_func(
         q,
         k_cache,
         v_cache,
