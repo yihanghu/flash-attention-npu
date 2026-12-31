@@ -12,6 +12,7 @@
 #include "../../custom_mask/ascend950/tree_host.hpp"
 #include "mha_bwd.cpp"
 #include "fa_metadata_args.h"
+#include "metadata_provenance.hpp"
 #include "combine_dispatch.hpp"
 #include "torch_npu/csrc/core/npu/NPUCachingAllocator.h"
 
@@ -41,6 +42,7 @@ static at::Tensor GetSchedulerMetadataImpl(FAMetadataArgs args, const at::Tensor
     if (qLengths.has_value()) {
         c10_npu::NPUCachingAllocator::recordStream(qLengths->storage().data_ptr(), stream);
     }
+    fa_metadata_provenance::Record(meta, static_cast<int32_t>(args.quantMode));
     return meta;
 }
 

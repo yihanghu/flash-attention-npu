@@ -584,8 +584,7 @@ def _flash_attn_forward_impl(
         attn_mask, attn_mask_packed_keep = _read_mask_context()
     quant_mode = _quant_mode(q, q_descale, k_descale, v_descale, mx_scale_q, mx_scale_k, mx_scale_v)
     native_mx = quant_mode == _QUANT_MODE_MXFP8
-    if native_mx:
-        _check_metadata_mode(scheduler_metadata, quant_mode)
+    _check_metadata_mode(scheduler_metadata, quant_mode)
     if cu_seqlens_q is not None:
         _validate_varlen_query(q, cu_seqlens_q, max_seqlen_q=max_seqlen_q)
     if attn_mask is not None or attn_mask_packed_keep is not None:

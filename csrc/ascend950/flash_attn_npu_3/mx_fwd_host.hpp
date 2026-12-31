@@ -38,6 +38,7 @@
 #include "../common/quant_mode.hpp"
 #include "combine_dispatch.hpp"
 #include "fa_metadata_args.h"
+#include "metadata_provenance.hpp"
 #include "fwd_dispatch.hpp"
 #include "fwd_tiling_policy.h"
 #include "tilingdata.h"
@@ -516,19 +517,12 @@ mx_fwd_host(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, const
                                              metadataMaskType != 0U, static_cast<uint32_t>(batch))),
                     "scheduler_metadata has incompatible mask/layout size");
         // Design doc 10.5 decision 6: a metadata built for another mode has a
-        // different schedule and must be rejected. While capturing the device
-        // read is illegal, so the Python adapter's build-mode record guards it.
-        if (!capturing) {
-            const int64_t modeOffset = static_cast<int64_t>(offsetof(FAInferTilingData, quantMode));
-            const auto recorded = metadata.narrow(0, modeOffset, static_cast<int64_t>(sizeof(uint32_t)))
-                                      .to(at::Device(at::kCPU))
-                                      .view(at::kInt);
-            const int32_t recordedMode = recorded.item<int32_t>();
-            TORCH_CHECK(recordedMode == static_cast<int32_t>(kQuantModeMxFp8),
-                        "scheduler_metadata was built for quantMode=", recordedMode,
-                        " but this forward runs quantMode=", static_cast<int32_t>(kQuantModeMxFp8),
-                        ": the two schedules are not interchangeable (design doc 10.5 decision 6)");
-        }
+        // different schedule and must be rejected. Outside capture the device
+        // quantMode field is authoritative; under capture the shared C++ host
+        // provenance registry is the fail-closed authority (so even raw ext.fwd
+        // callers cannot bypass provenance).
+        fa_metadata_provenance::Validate(metadata, static_cast<int32_t>(kQuantModeMxFp8), capturing,
+                                         static_cast<int64_t>(offsetof(FAInferTilingData, quantMode)));
         mxMetadata = metadata;
     }
 

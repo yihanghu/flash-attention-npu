@@ -58,7 +58,7 @@ def test_flash_attn_kvcache_graph(is_causal, metadata_copy):
 def test_d512_flash_attn_kvcache_graph():
     if "Ascend950" not in torch.npu.get_device_name():
         pytest.skip("Ascend950 D512 graph replay")
-    _check_kvcache_graph(False, "copy_", 512)
+    _check_kvcache_graph(False, "original", 512)
 
 
 def _check_kvcache_graph(is_causal, metadata_copy, head_size):
@@ -114,7 +114,7 @@ def _check_kvcache_graph(is_causal, metadata_copy, head_size):
     golden_out_ref = golden_out_ref.squeeze(0)
     golden_out_pt = golden_out_pt.squeeze(0)
 
-    _run_flash_attn(
+    eager_out, eager_lse = _run_flash_attn(
         query,
         key_cache,
         value_cache,
@@ -125,6 +125,29 @@ def _check_kvcache_graph(is_causal, metadata_copy, head_size):
         is_causal,
     )
     torch.npu.synchronize()
+
+    # Copies of scheduler_metadata are accepted eagerly (the device quantMode
+    # field is authoritative), but capture requires the exact buffer produced by
+    # get_scheduler_metadata: a clone/copy is unregistered and fails closed.
+    if metadata_copy != "original":
+        graph = torch.npu.NPUGraph()
+        with pytest.raises(RuntimeError, match="was not produced by get_scheduler_metadata"):
+            with torch.npu.graph(graph):
+                _run_flash_attn(
+                    query,
+                    key_cache,
+                    value_cache,
+                    cache_seqlens,
+                    page_table,
+                    cu_seqlens_q,
+                    scheduler_metadata,
+                    is_causal,
+                )
+        torch.npu.synchronize()
+        assert_fa_close(eager_out, golden_out_ref, golden_out_pt, name="eager out")
+        if head_size == 512:
+            assert_fa_close(eager_lse, golden_lse_ref[0], golden_lse_pt[0], name="eager lse")
+        return
 
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):

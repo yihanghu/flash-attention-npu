@@ -30,6 +30,7 @@
 #include "tiling.cpp"
 #include "tilingdata.h"
 #include "fa_metadata_args.h"
+#include "metadata_provenance.hpp"
 #include "device_triu_mask.h"
 // Native MXFP8 forward (design doc 10.2 / 10.3 / 10.5 / 10.8): a self-contained
 // head file shared by the C++ host TUs of this extension.
@@ -472,6 +473,15 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
         TORCH_CHECK(static_cast<uint64_t>(schedMd.nbytes()) == fa_metadata::MetadataBytesWithKv(hasMask, batch_size),
                     "scheduler_metadata buffer size must exactly match this call's "
                     "causal/window-derived layout");
+        // Design doc 10.5 decision 6 / 10.9: reject metadata built for another
+        // quantization mode. Eager reads the device quantMode field; capture
+        // uses the shared host provenance registry (fail-closed) because a
+        // device read is illegal while capturing.
+        aclmdlRICaptureStatus captureStatus = ACL_MODEL_RI_CAPTURE_STATUS_NONE;
+        const bool capturing = aclmdlRICaptureGetInfo(aclStream, &captureStatus, nullptr) == ACL_SUCCESS &&
+                               captureStatus != ACL_MODEL_RI_CAPTURE_STATUS_NONE;
+        fa_metadata_provenance::Validate(schedMd, static_cast<int32_t>(quantMode), capturing,
+                                         static_cast<int64_t>(offsetof(FAInferTilingData, quantMode)));
 
         metaBase = static_cast<uint8_t*>(schedMd.data_ptr());
         tilingDevice = metaBase + fa_metadata::TilingOffset(hasMask);

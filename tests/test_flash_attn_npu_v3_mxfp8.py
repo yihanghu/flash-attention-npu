@@ -1932,12 +1932,17 @@ def _raw_fwd(
     mx_scale_k=None,
     mx_scale_v=None,
     build_scheduler_metadata=False,
+    q_descale=None,
+    k_descale=None,
+    v_descale=None,
+    softmax_scale=None,
+    mx_placeholder=True,
 ):
     import flash_attn_npu_3_950 as ext
 
     if layout is None:
         layout = fa._LAYOUT_BSND
-    placeholder = torch.zeros(1, dtype=torch.uint8, device=device)
+    placeholder = torch.zeros(1, dtype=torch.uint8, device=device) if mx_placeholder else None
     return ext.fwd(
         q=q,
         k=k,
@@ -1959,10 +1964,10 @@ def _raw_fwd(
         rotary_cos=None,
         rotary_sin=None,
         seqlens_rotary=None,
-        q_descale=None,
-        k_descale=None,
-        v_descale=None,
-        softmax_scale=None,
+        q_descale=q_descale,
+        k_descale=k_descale,
+        v_descale=v_descale,
+        softmax_scale=softmax_scale,
         is_causal=False,
         window_size_left=-1,
         window_size_right=-1,
@@ -3142,3 +3147,304 @@ def test_native_mx_phase_b_fake_and_compile_fd_combine(device):
     torch.npu.synchronize()
     assert torch.equal(out_c_c, out_c_e)
     assert torch.equal(lse_c_c, lse_c_e)
+
+
+# ── B-1/B-2 fix regressions: all-mode provenance, capture fail-closed ────────
+
+
+_METADATA_UNREGISTERED_ERROR = (
+    "scheduler_metadata was not produced by get_scheduler_metadata, so its recorded "
+    "quantMode cannot be verified while the current stream is capturing "
+    "(design doc 10.5 decision 6)"
+)
+
+
+def _metadata_cross_mode_error(recorded, quant_mode):
+    return (
+        f"scheduler_metadata was built for quantMode={recorded} but this forward runs "
+        f"quantMode={quant_mode}: the two schedules are not interchangeable "
+        "(design doc 10.5 decision 6)"
+    )
+
+
+def _all_mode_metadata_operands(device):
+    case = native_case(q_lengths=(65,), k_lengths=(129,), q_heads=4, kv_heads=2, seed=42)
+    q_mx, k_mx, v_mx = (t.to(device) for t in case["qkv"])
+    qs, ks, vs = public_scales(case, device)
+    q_bf_cpu, k_bf_cpu, v_bf_cpu = decoded_inputs(case, dtype=torch.bfloat16)
+    q_fp_cpu, k_fp_cpu, v_fp_cpu = (
+        t.float().to(torch.float8_e4m3fn) for t in (q_bf_cpu, k_bf_cpu, v_bf_cpu)
+    )
+    q_bf, k_bf, v_bf = (t.to(device) for t in (q_bf_cpu, k_bf_cpu, v_bf_cpu))
+    q_fp, k_fp, v_fp = (t.to(device) for t in (q_fp_cpu, k_fp_cpu, v_fp_cpu))
+    descale = torch.ones((1, 2), dtype=torch.float32, device=device)
+    native = fa._to_native_mx_scales(
+        q_mx,
+        k_mx,
+        v_mx,
+        layout=fa._LAYOUT_BSND,
+        page_table=None,
+        mx_scale_q=qs,
+        mx_scale_k=ks,
+        mx_scale_v=vs,
+    )
+    seqused = torch.full((1,), 129, dtype=torch.int32, device=device)
+    scale = 128**-0.5
+    metadata_common = dict(
+        batch_size=1,
+        max_seqlen_q=65,
+        max_seqlen_k=129,
+        num_heads_q=4,
+        num_heads_kv=2,
+        headdim=128,
+        cache_seqlens=seqused,
+        num_splits=0,
+    )
+    metas = {
+        "bf16": _fa3_metadata(**metadata_common, quant_mode=0, qkv_dtype=torch.bfloat16),
+        "fp8": _fa3_metadata(**metadata_common, quant_mode=1, qkv_dtype=torch.float8_e4m3fn),
+        "mx": _fa3_metadata(**metadata_common, quant_mode=2, qkv_dtype=torch.float8_e4m3fn),
+    }
+    operands = dict(
+        q_bf=q_bf,
+        k_bf=k_bf,
+        v_bf=v_bf,
+        q_fp=q_fp,
+        k_fp=k_fp,
+        v_fp=v_fp,
+        q_mx=q_mx,
+        k_mx=k_mx,
+        v_mx=v_mx,
+        qs=qs,
+        ks=ks,
+        vs=vs,
+        descale=descale,
+        native=native,
+    )
+
+    def public_call(mode, meta):
+        common = dict(
+            cache_seqlens=seqused,
+            softmax_scale=scale,
+            return_softmax_lse=True,
+            num_splits=0,
+            scheduler_metadata=meta,
+        )
+        if mode == "bf16":
+            return flash_attn_with_kvcache(q_bf, k_bf, v_bf, **common)
+        if mode == "fp8":
+            return flash_attn_with_kvcache(
+                q_fp,
+                k_fp,
+                v_fp,
+                q_descale=descale,
+                k_descale=descale,
+                v_descale=descale,
+                **common,
+            )
+        return flash_attn_with_kvcache(
+            q_mx, k_mx, v_mx, scales=BlockScales(q=qs, k=ks, v=vs), **common
+        )
+
+    def raw_call(mode, meta):
+        common = dict(
+            seqused_k=seqused,
+            scheduler_metadata=meta,
+            softmax_scale=scale,
+            mx_placeholder=False,
+        )
+        if mode == "bf16":
+            return _raw_fwd(device, q_bf, k_bf, v_bf, **common)
+        if mode == "fp8":
+            return _raw_fwd(
+                device,
+                q_fp,
+                k_fp,
+                v_fp,
+                q_descale=descale,
+                k_descale=descale,
+                v_descale=descale,
+                **common,
+            )
+        return _raw_fwd(
+            device,
+            q_mx,
+            k_mx,
+            v_mx,
+            mx_scale_q=native[0],
+            mx_scale_k=native[1],
+            mx_scale_v=native[2],
+            **common,
+        )
+
+    return metas, operands, public_call, raw_call
+
+
+_QUANT_MODES = {"bf16": 0, "fp8": 1, "mx": 2}
+
+
+@pytest.mark.parametrize(
+    "forward_mode,meta_mode",
+    [
+        ("bf16", "fp8"),
+        ("bf16", "mx"),
+        ("fp8", "bf16"),
+        ("fp8", "mx"),
+        ("mx", "bf16"),
+        ("mx", "fp8"),
+    ],
+)
+def test_cross_mode_scheduler_metadata_rejected_public_and_raw(device, forward_mode, meta_mode):
+    metas, _, public_call, raw_call = _all_mode_metadata_operands(device)
+    expected = _metadata_cross_mode_error(_QUANT_MODES[meta_mode], _QUANT_MODES[forward_mode])
+    for label, call in (("public", public_call), ("raw", raw_call)):
+        exc = _capture_exception(lambda call=call: call(forward_mode, metas[meta_mode]))
+        assert type(exc) is RuntimeError, f"{label}: {type(exc)}"
+        assert str(exc) == expected, f"{label}: {str(exc)!r}"
+
+
+def test_bf16_rejects_fp8_metadata_schedule_regression(device):
+    # Blind-review regression: BF16 reusing FP8 metadata used to be accepted
+    # silently and produced a wrong output (max abs error 0.08057). The schedules
+    # differ beyond the quantMode byte, and both public and raw eager paths must
+    # reject with the decision-6 message.
+    metas, _, public_call, raw_call = _all_mode_metadata_operands(device)
+    meta_bf, meta_fp = metas["bf16"], metas["fp8"]
+    torch.npu.synchronize()
+    assert meta_bf[3568:3572].view(torch.int32).item() == 0
+    assert meta_fp[3568:3572].view(torch.int32).item() == 1
+    normalized_bf = meta_bf.cpu().clone()
+    normalized_fp = meta_fp.cpu().clone()
+    normalized_bf[3568:3572] = 0
+    normalized_fp[3568:3572] = 0
+    assert not torch.equal(normalized_bf, normalized_fp)
+    expected = _metadata_cross_mode_error(1, 0)
+    for label, call in (("public", public_call), ("raw", raw_call)):
+        exc = _capture_exception(lambda call=call: call("bf16", meta_fp))
+        assert type(exc) is RuntimeError, f"{label}: {type(exc)}"
+        assert str(exc) == expected, f"{label}: {str(exc)!r}"
+
+
+def test_eager_device_quant_mode_is_authoritative_all_modes(device):
+    metas, _, public_call, raw_call = _all_mode_metadata_operands(device)
+    tamper_to = {"bf16": 1, "fp8": 0, "mx": 0}
+    for mode in ("bf16", "fp8", "mx"):
+        meta = metas[mode]
+        recorded = tamper_to[mode]
+        meta[3568:3572].view(torch.int32).fill_(recorded)
+        torch.npu.synchronize()
+        expected = _metadata_cross_mode_error(recorded, _QUANT_MODES[mode])
+        for label, call in (("public", public_call), ("raw", raw_call)):
+            exc = _capture_exception(lambda call=call, meta=meta: call(mode, meta))
+            assert type(exc) is RuntimeError, f"{label}/{mode}: {type(exc)}"
+            assert str(exc) == expected, f"{label}/{mode}: {str(exc)!r}"
+
+
+@pytest.mark.parametrize("forward_mode", ["bf16", "fp8", "mx"])
+def test_capture_rejects_cross_mode_and_unregistered_metadata_all_modes(device, forward_mode):
+    metas, _, public_call, raw_call = _all_mode_metadata_operands(device)
+    unregistered = torch.zeros_like(metas[forward_mode])
+    clone = metas[forward_mode].clone()
+    for label, call in (("public", public_call), ("raw", raw_call)):
+        for name, meta in (("zeros", unregistered), ("clone", clone)):
+            torch.npu.synchronize()
+            with pytest.raises(RuntimeError) as excinfo:
+                graph = torch.npu.NPUGraph()
+                with torch.npu.graph(graph):
+                    call(forward_mode, meta)
+            torch.npu.synchronize()
+            assert type(excinfo.value) is RuntimeError, f"{label}/{name}: {type(excinfo.value)}"
+            assert str(excinfo.value) == _METADATA_UNREGISTERED_ERROR, (
+                f"{label}/{name}: {str(excinfo.value)!r}"
+            )
+        for meta_mode, meta in metas.items():
+            if meta_mode == forward_mode:
+                continue
+            expected = _metadata_cross_mode_error(
+                _QUANT_MODES[meta_mode], _QUANT_MODES[forward_mode]
+            )
+            torch.npu.synchronize()
+            with pytest.raises(RuntimeError) as excinfo:
+                graph = torch.npu.NPUGraph()
+                with torch.npu.graph(graph):
+                    call(forward_mode, meta)
+            torch.npu.synchronize()
+            assert type(excinfo.value) is RuntimeError, (
+                f"{label}/{meta_mode}: {type(excinfo.value)}"
+            )
+            assert str(excinfo.value) == expected, f"{label}/{meta_mode}: {str(excinfo.value)!r}"
+
+
+def test_raw_mx_capture_rejects_cloned_bf16_and_tampered_clone(device):
+    metas, operands, _, raw_call = _all_mode_metadata_operands(device)
+    meta_mx, meta_bf = metas["mx"], metas["bf16"]
+    clone = meta_mx.clone()
+    tampered_clone = meta_mx.clone()
+    tampered_clone[3568:3572].view(torch.int32).fill_(0)
+    cases = (
+        (clone, _METADATA_UNREGISTERED_ERROR),
+        (tampered_clone, _METADATA_UNREGISTERED_ERROR),
+        (meta_bf, _metadata_cross_mode_error(0, 2)),
+    )
+    for meta, expected in cases:
+        torch.npu.synchronize()
+        with pytest.raises(RuntimeError) as excinfo:
+            graph = torch.npu.NPUGraph()
+            with torch.npu.graph(graph):
+                raw_call("mx", meta)
+        torch.npu.synchronize()
+        assert type(excinfo.value) is RuntimeError
+        assert str(excinfo.value) == expected
+    # Eager cloned metadata is accepted by device quantMode read; a device-tampered
+    # clone (quantMode=0) is rejected even though its host record came from MX.
+    eager_ok, eager_lse = raw_call("mx", clone)
+    auto_out, auto_lse = raw_call("mx", None)
+    torch.npu.synchronize()
+    assert torch.equal(eager_ok, auto_out) and torch.equal(eager_lse, auto_lse)
+    exc = _capture_exception(lambda: raw_call("mx", tampered_clone))
+    assert type(exc) is RuntimeError
+    assert str(exc) == _metadata_cross_mode_error(0, 2)
+
+
+def test_capture_registered_metadata_matches_eager_all_modes(device):
+    metas, operands, public_call, raw_call = _all_mode_metadata_operands(device)
+    for mode in ("bf16", "fp8", "mx"):
+        meta = metas[mode]
+        for label, call in (("public", public_call), ("raw", raw_call)):
+            eager_out, eager_lse = call(mode, meta)
+            torch.npu.synchronize()
+            graph = torch.npu.NPUGraph()
+            with torch.npu.graph(graph):
+                cap_out, cap_lse = call(mode, meta)
+            graph.replay()
+            torch.npu.synchronize()
+            assert torch.equal(cap_out, eager_out), f"{label}/{mode} out"
+            assert torch.equal(cap_lse, eager_lse), f"{label}/{mode} lse"
+
+    # Raw MX build_scheduler_metadata=True path stays capture-safe == eager.
+    seqused_build = torch.full((1,), 129, dtype=torch.int32, device=device)
+
+    def build_call():
+        return _raw_fwd(
+            device,
+            operands["q_mx"],
+            operands["k_mx"],
+            operands["v_mx"],
+            seqused_k=seqused_build,
+            mx_scale_q=operands["native"][0],
+            mx_scale_k=operands["native"][1],
+            mx_scale_v=operands["native"][2],
+            softmax_scale=128**-0.5,
+            build_scheduler_metadata=True,
+            mx_placeholder=False,
+        )
+
+    eager_build_out, eager_build_lse = build_call()
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        cap_build_out, cap_build_lse = build_call()
+    graph.replay()
+    torch.npu.synchronize()
+    assert torch.equal(cap_build_out, eager_build_out)
+    assert torch.equal(cap_build_lse, eager_build_lse)
