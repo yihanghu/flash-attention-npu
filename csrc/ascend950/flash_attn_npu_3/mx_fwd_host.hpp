@@ -3,15 +3,16 @@
 #ifndef FA950_V3_MX_FWD_HOST_HPP
 #define FA950_V3_MX_FWD_HOST_HPP
 
-// Host side of the native-MXFP8 forward path for Ascend 950 v3 (M3 Phase A).
+// Host side of the native-MXFP8 forward path for Ascend 950 v3 (M3 Phase B).
 //
 // mha_fwd delegates to mx_fwd_host() as soon as it classifies the call as
-// quantMode == kQuantModeMxFp8. The MX kernel self-schedules from MxFwdArgs,
-// so Phase A supports only num_splits 0/1 and no scheduler_metadata; FlashDecode
-// and metadata are Phase B/C work. Everything below validates the call,
-// canonicalises Q/K/V and their E8M0 scales into contiguous head-major padded
-// buffers, builds per-batch device metadata (seqlenMeta/tokenBase), picks the
-// production tile geometry with the shared fa950_mx_plan arithmetic, and
+// quantMode == kQuantModeMxFp8. The MX kernel self-schedules from MxFwdArgs and
+// now supports FlashDecode split/combine and scheduler metadata (provenance /
+// validation / auto-FD policy alignment; design doc 10.9 exempts kernel
+// consumption of the metadata scheduling fields). Everything below validates
+// the call, canonicalises Q/K/V and their E8M0 scales into contiguous head-major
+// padded buffers, builds per-batch device metadata (seqlenMeta/tokenBase), picks
+// the production tile geometry with the shared fa950_mx_plan arithmetic, and
 // launches through launch_fwd() -> launch_fwd_dispatch()'s MX branch.
 //
 // MX output is always BF16 and the LSE is FP32 (same contract as FA4).
@@ -35,13 +36,24 @@
 #include "../common/mxfp8/mx_fwd_args.hpp"
 #include "../common/mxfp8/mx_l1_plan.hpp"
 #include "../common/quant_mode.hpp"
+#include "combine_dispatch.hpp"
+#include "fa_metadata_args.h"
 #include "fwd_dispatch.hpp"
+#include "fwd_tiling_policy.h"
 #include "tilingdata.h"
 #include "tiling/platform/platform_ascendc.h"
 #include "torch_npu/csrc/core/npu/NPUCachingAllocator.h"
 #include "torch_npu/csrc/core/npu/NPUStream.h"
 
 namespace FaMxFwd {
+
+// Defined in flash_api.cpp (host TU) right after GetSchedulerMetadataImpl:
+// launches the shared AICPU metadata kernel for a native-MXFP8 call. The
+// metadata is provenance / auto-FD policy alignment; the MX kernel itself
+// self-schedules from MxFwdArgs.
+at::Tensor mx_build_scheduler_metadata(FAMetadataArgs args, const at::Tensor& kvLengths,
+                                       const std::optional<at::Tensor>& qLengths, const char* kv_name,
+                                       const char* q_name);
 
 namespace mx_host {
 
@@ -151,7 +163,7 @@ inline Geometry PickGeometry(int64_t dqk, int64_t dv)
 
 } // namespace mx_host
 
-// Native MXFP8 forward host entry for Ascend 950 v3 (M3 Phase A).
+// Native MXFP8 forward host entry for Ascend 950 v3 (M3 Phase B).
 // Returns {out, softmax_lse} exactly like mha_fwd, with out always BF16 and
 // softmax_lse always FP32.
 inline std::vector<at::Tensor>
@@ -161,18 +173,16 @@ mx_fwd_host(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, const
             const std::optional<int64_t>& max_seqlen_q_, const std::optional<int64_t>& max_seqlen_k_,
             const std::optional<at::Tensor>& page_table_, const std::optional<float>& softmax_scale_, bool is_causal,
             int64_t window_size_left, int64_t window_size_right, float softcap, int64_t num_splits, bool return_lse,
-            const std::optional<at::Tensor>& scheduler_metadata_, int64_t layout, const at::Tensor& mx_scale_q,
-            const at::Tensor& mx_scale_k, const at::Tensor& mx_scale_v)
+            const std::optional<at::Tensor>& scheduler_metadata_, int64_t layout, bool build_scheduler_metadata,
+            const at::Tensor& mx_scale_q, const at::Tensor& mx_scale_k, const at::Tensor& mx_scale_v)
 {
     using namespace mx_host;
 
     const c10::OptionalDeviceGuard deviceGuard(device_of(q));
     const auto current = c10_npu::getCurrentNPUStream();
     const auto aclStream = current.stream(false);
-    TORCH_CHECK(!scheduler_metadata_.has_value(),
-                "native MXFP8 on 950 backend (v3) Phase A does not support scheduler_metadata");
-    TORCH_CHECK(num_splits == 0 || num_splits == 1,
-                "native MXFP8 on 950 backend (v3) Phase A does not support num_splits > 1");
+    TORCH_CHECK(!build_scheduler_metadata || !scheduler_metadata_.has_value(),
+                "cannot request both automatic and supplied scheduler metadata");
 
     // ── 1. validation (mirrors BF16 v4 messages) ───────────────────────────
     const bool paged = page_table_.has_value();
@@ -451,6 +461,76 @@ mx_fwd_host(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, const
     bool windowIsLocal = false;
     fa_window::NormalizeAttentionWindow(is_causal, declaredQ, declaredK, windowLeft, windowRight, windowIsCausal,
                                         windowIsLocal);
+
+    // ── 2d. scheduler metadata (provenance / auto-FD policy alignment) ─────
+    at::Tensor mxMetadata;
+    const int64_t rawNumSplits = num_splits;
+    if (build_scheduler_metadata) {
+        uint32_t metadataBlockDim = aicCores;
+        if (declaredQ > 0 && declaredQ <= 16 && declaredK < 1024) {
+            const uint64_t decodeTaskUpperBound = static_cast<uint64_t>(batch) * static_cast<uint64_t>(numHeads);
+            if (decodeTaskUpperBound > 0U && decodeTaskUpperBound < metadataBlockDim) {
+                metadataBlockDim = static_cast<uint32_t>(decodeTaskUpperBound);
+            }
+        }
+        const bool qCumulative = isTnd && !seqused_q_.has_value();
+        const bool kvCumulative = !seqused_k_.has_value();
+        FAMetadataArgs mArgs{};
+        mArgs.seqlensQAddr = seqused_q_.has_value() ? reinterpret_cast<uint64_t>(seqused_q_->data_ptr())
+                                                    : (isTnd ? reinterpret_cast<uint64_t>(cuQ.data_ptr()) : 0U);
+        mArgs.cacheSeqlensAddr = reinterpret_cast<uint64_t>(seqlensK.data_ptr());
+        mArgs.batch = static_cast<uint32_t>(batch);
+        mArgs.numHeads = static_cast<uint32_t>(numHeads);
+        mArgs.numHeadsK = static_cast<uint32_t>(numHeadsKv);
+        mArgs.embeddingSize = static_cast<uint32_t>(dqk);
+        mArgs.embeddingSizeV = static_cast<uint32_t>(dv);
+        mArgs.blockSize = paged ? static_cast<uint32_t>(pageBlock) : 128U;
+        mArgs.maxQSeqlen = static_cast<uint32_t>(seqlenQ);
+        mArgs.maskType = windowIsLocal ? 4U : (windowIsCausal ? 1U : 0U);
+        mArgs.windowSizeLeft = windowLeft;
+        mArgs.windowSizeRight = windowRight;
+        mArgs.blockDim = metadataBlockDim;
+        mArgs.qCumulative = qCumulative ? 1U : 0U;
+        mArgs.kvCumulative = kvCumulative ? 1U : 0U;
+        mArgs.pagedKV = paged ? 1U : 0U;
+        mArgs.quantMode = kQuantModeMxFp8;
+        mArgs.numSplits = static_cast<uint32_t>(rawNumSplits);
+
+        std::optional<at::Tensor> qLengths;
+        const char* q_name = "seqlens_q";
+        if (seqused_q_.has_value()) {
+            qLengths = seqused_q_;
+            q_name = "seqused_q";
+        } else if (isTnd) {
+            qLengths = cuQ;
+            q_name = "cu_seqlens_q";
+        }
+        mxMetadata =
+            mx_build_scheduler_metadata(mArgs, seqlensK, qLengths, kvCumulative ? "cu_seqlens_k" : "seqused_k", q_name);
+    } else if (scheduler_metadata_.has_value()) {
+        const auto& metadata = scheduler_metadata_.value();
+        TORCH_CHECK(metadata.device() == q.device() && metadata.dtype() == at::kByte && metadata.is_contiguous(),
+                    "scheduler_metadata must be a contiguous NPU byte tensor");
+        const uint32_t metadataMaskType = windowIsLocal ? 4U : (windowIsCausal ? 1U : 0U);
+        TORCH_CHECK(metadata.nbytes() == static_cast<int64_t>(fa_metadata::MetadataBytesWithKv(
+                                             metadataMaskType != 0U, static_cast<uint32_t>(batch))),
+                    "scheduler_metadata has incompatible mask/layout size");
+        // Design doc 10.5 decision 6: a metadata built for another mode has a
+        // different schedule and must be rejected. While capturing the device
+        // read is illegal, so the Python adapter's build-mode record guards it.
+        if (!capturing) {
+            const int64_t modeOffset = static_cast<int64_t>(offsetof(FAInferTilingData, quantMode));
+            const auto recorded = metadata.narrow(0, modeOffset, static_cast<int64_t>(sizeof(uint32_t)))
+                                      .to(at::Device(at::kCPU))
+                                      .view(at::kInt);
+            const int32_t recordedMode = recorded.item<int32_t>();
+            TORCH_CHECK(recordedMode == static_cast<int32_t>(kQuantModeMxFp8),
+                        "scheduler_metadata was built for quantMode=", recordedMode,
+                        " but this forward runs quantMode=", static_cast<int32_t>(kQuantModeMxFp8),
+                        ": the two schedules are not interchangeable (design doc 10.5 decision 6)");
+        }
+        mxMetadata = metadata;
+    }
 
     // ── 3. per-batch lengths / offsets ─────────────────────────────────────
     std::vector<int64_t> kvLens(batch, 0);
@@ -962,16 +1042,53 @@ mx_fwd_host(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, const
         tokenBase = at::stack({outBase, lseBase}, 1).contiguous();
     }
 
-    // ── 8. self-scheduled launch geometry (Phase A: no FlashDecode) ───────
+    // ── 8. FlashDecode split (BF16-aligned eligibility / policy) ──────────
+    const uint32_t fdGroupSize = static_cast<uint32_t>(numHeads / numHeadsKv);
+    const bool minQPositive = capturing ? effMaxQ > 0 : minQLen > 0;
+    const bool fdShapeSupported = !windowIsLocal && minQPositive && effMaxQ > 0 && effMaxQ <= 16 && effMaxKv >= 1024 &&
+                                  static_cast<uint64_t>(effMaxQ) * fdGroupSize <= 128 && rawNumSplits != 1;
     const uint32_t qTilesPerBatch = CeilDivTo(static_cast<uint64_t>(effMaxQ), qTile);
     const uint64_t baseNum =
         static_cast<uint64_t>(batch) * static_cast<uint64_t>(numHeads) * static_cast<uint64_t>(qTilesPerBatch);
     const uint32_t repKvTiles = CeilDivTo(static_cast<uint64_t>(effMaxKv), kvTile);
-    const uint32_t numSplits = 1U;
-    const uint32_t kvTilesPerSplit = std::max<uint32_t>(repKvTiles, 1U);
+    const uint32_t repRowNum = static_cast<uint32_t>(effMaxQ);
+    const bool singleRowDecode = effMaxQ == 1;
+    const uint32_t cfdMax = std::min<uint32_t>(aicCores, MAX_FD_ACTIVE_CORE_NUM);
+    const uint64_t partialCap = baseNum > 0 ? (MAX_FD_PARTIAL_NUM / baseNum) : 0;
+    const bool fdEligible = fdShapeSupported && baseNum > 0 &&
+                            baseNum <= static_cast<uint64_t>(MAX_FD_COMBINE_TASK_NUM) && cfdMax >= 2 && partialCap >= 2;
+
+    uint32_t effectiveSplit = 1U;
+    if (fdEligible) {
+        if (rawNumSplits == 0) {
+            effectiveSplit = fa950_plan::FdAutoSplit(static_cast<uint32_t>(baseNum), cfdMax, repKvTiles, repRowNum,
+                                                     singleRowDecode, static_cast<uint32_t>(partialCap));
+        } else if (rawNumSplits > 1) {
+            effectiveSplit = static_cast<uint32_t>(std::min<int64_t>(rawNumSplits, static_cast<int64_t>(partialCap)));
+        }
+    }
+    const bool flashDecode = fdEligible && effectiveSplit >= 2U;
+    const uint32_t numSplits = flashDecode ? effectiveSplit : 1U;
+    const uint32_t kvTilesPerSplit = flashDecode ? std::max<uint32_t>(1U, (repKvTiles + numSplits - 1U) / numSplits)
+                                                 : std::max<uint32_t>(repKvTiles, 1U);
+    // fwd_combine caps the split count at 256 (see mha_combine).
+    TORCH_CHECK(numSplits <= 256U, "FlashAttention combine only supports num_splits at most 256");
+
+    at::Tensor partialO;
+    at::Tensor partialLse;
+    const int64_t totalQ = q.size(0);
+    if (flashDecode) {
+        if (isTnd) {
+            partialO = at::zeros({numSplits, numHeads, totalQ, dv}, q.options().dtype(at::kFloat));
+            partialLse = at::zeros({numSplits, numHeads, totalQ}, q.options().dtype(at::kFloat));
+        } else {
+            partialO = at::empty({numSplits, batch, numHeads, seqlenQ, dv}, q.options().dtype(at::kFloat));
+            partialLse = at::empty({numSplits, batch, numHeads, seqlenQ}, q.options().dtype(at::kFloat));
+        }
+    }
 
     // ── 9. schedule ────────────────────────────────────────────────────────
-    const uint64_t totalTasks = baseNum;
+    const uint64_t totalTasks = baseNum * numSplits;
     const uint32_t launchBlockDim =
         static_cast<uint32_t>(std::max<uint64_t>(1U, std::min<uint64_t>(aicCores, totalTasks)));
 
@@ -987,8 +1104,8 @@ mx_fwd_host(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, const
     args.vScaleAddr = AddrOf(vScaleCanon);
     args.outAddr = AddrOf(out);
     args.lseAddr = return_lse ? AddrOf(softmaxlse) : 0U;
-    args.partialOAddr = 0U;
-    args.partialLseAddr = 0U;
+    args.partialOAddr = flashDecode ? AddrOf(partialO) : 0U;
+    args.partialLseAddr = flashDecode ? AddrOf(partialLse) : 0U;
     args.pScaleDumpAddr = 0U; // production never reads the consumed L1P P scale back
     args.seqlenMetaAddr = AddrOf(seqlenMeta);
     args.tokenBaseAddr = AddrOf(tokenBase);
@@ -1012,12 +1129,11 @@ mx_fwd_host(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, const
     args.windowRight = static_cast<int32_t>(windowRight);
     args.blockDim = launchBlockDim;
     args.returnLse = return_lse ? 1U : 0U;
-    args.flashDecode = 0U;
+    args.flashDecode = flashDecode ? 1U : 0U;
     args.softmaxScale = scale;
     args.softcap = softcap;
 
     // out is contiguous BSND / packed TND and LSE is [B, H, S] / [H, total_q].
-    const int64_t totalQ = q.size(0);
     args.outHeadStride = static_cast<uint32_t>(dv);
     args.outSeqStride = static_cast<uint32_t>(numHeads * dv);
     args.lseHeadStride = isTnd ? static_cast<uint32_t>(totalQ) : static_cast<uint32_t>(seqlenQ);
@@ -1027,10 +1143,11 @@ mx_fwd_host(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, const
     args.kvTilesPerSplit = kvTilesPerSplit;
     args.partialLayout = isTnd ? 1U : 0U;
 
-    const auto forwardAttrs = FA_DFX_ATTRS(
-        {"causal", is_causal}, {"window_size", fa_profile::WindowSize{windowLeft, windowRight}},
-        {"softmax_scale", scale}, {"softcap", softcap}, {"num_splits", num_splits}, {"mx_num_splits", numSplits},
-        {"mx_q_tile", qTile}, {"mx_kv_tile", kvTile}, {"mx_dqk_pad", dqkPad}, {"mx_dv_pad", dvPad});
+    const auto forwardAttrs =
+        FA_DFX_ATTRS({"causal", is_causal}, {"window_size", fa_profile::WindowSize{windowLeft, windowRight}},
+                     {"softmax_scale", scale}, {"softcap", softcap}, {"num_splits", num_splits},
+                     {"mx_num_splits", numSplits}, {"mx_q_tile", qTile}, {"mx_kv_tile", kvTile}, {"mx_dqk_pad", dqkPad},
+                     {"mx_dv_pad", dvPad}, {"mx_flash_decode", flashDecode});
 
     FwdLaunchArgs fwdArgs{};
     fwdArgs.quant_mode = kQuantModeMxFp8;
@@ -1060,9 +1177,146 @@ mx_fwd_host(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, const
          fa_profile::ConcatAttrs(forwardAttrs, FA_DFX_ATTRS({"return_lse", return_lse}))},
         [fwdArgs] { launch_fwd(fwdArgs); });
 
-    // ── 11. stream recording ───────────────────────────────────────────────
-    for (const auto& tensor :
-         {qCanon, qScaleCanon, kCanon, kScaleCanon, vCanon, vScaleCanon, seqlenMeta, tokenBase, out, softmaxlse}) {
+    // ── 11. TND FlashDecode unused-token backup ────────────────────────────
+    // A TND FlashDecode combine writes every packed token; rows outside every
+    // sequence's used qLen must keep the caller's (or uninitialised) values.
+    at::Tensor outBackup;
+    at::Tensor lseBackup;
+    bool restoreTndUnused = false;
+    if (flashDecode && isTnd && totalQ > 0) {
+        if (capturing) {
+            restoreTndUnused = true;
+        } else {
+            int64_t usedTotal = 0;
+            for (int64_t b = 0; b < batch; ++b) {
+                usedTotal += qLens[b];
+            }
+            restoreTndUnused = usedTotal < totalQ;
+        }
+        if (restoreTndUnused) {
+            outBackup = out.clone();
+            if (return_lse) {
+                lseBackup = softmaxlse.clone();
+            }
+        }
+    }
+
+    // ── 12. FlashDecode combine ────────────────────────────────────────────
+    if (flashDecode) {
+        const uint32_t nsAlign = (numSplits + 7U) / 8U * 8U;
+        const uint32_t dAlign = (static_cast<uint32_t>(dv) + 15U) / 16U * 16U;
+        // mha_combine's 150 KiB tile heuristic for a BF16 output.
+        const uint64_t perRow = static_cast<uint64_t>(nsAlign) * 16U + static_cast<uint64_t>(16U + 2U + 4U) * dAlign;
+        uint32_t tileRows = 8U;
+        for (uint32_t candidate : {32U, 24U, 16U, 8U}) {
+            if (static_cast<uint64_t>(candidate) * perRow <= 150U * 1024U) {
+                tileRows = candidate;
+                break;
+            }
+        }
+        TORCH_CHECK(static_cast<uint64_t>(tileRows) * perRow <= 150U * 1024U,
+                    "combine tile exceeds 150 KiB UB budget for head_dim=", dv);
+        const int64_t combineSeqlen = isTnd ? totalQ : seqlenQ;
+        const uint64_t rowBlocks = (static_cast<uint64_t>(combineSeqlen) + tileRows - 1U) / tileRows;
+        const uint64_t headBatch =
+            isTnd ? static_cast<uint64_t>(numHeads) : static_cast<uint64_t>(batch) * static_cast<uint64_t>(numHeads);
+        const uint64_t combineTasks = headBatch * rowBlocks;
+
+        CombineLaunchArgs combine{};
+        combine.aclStream = aclStream;
+        combine.launchBlockDim = static_cast<uint32_t>(
+            std::max<uint64_t>(1U, std::min<uint64_t>(std::max<uint32_t>(aicCores, 1U), combineTasks)));
+        combine.isDense = isTnd ? 0U : 1U;
+        combine.writeLse = return_lse ? 1U : 0U;
+        combine.numSplits = numSplits;
+        combine.batch = isTnd ? 1U : static_cast<uint32_t>(batch);
+        combine.seqlen = static_cast<uint32_t>(combineSeqlen);
+        combine.numHeads = static_cast<uint32_t>(numHeads);
+        combine.headDim = static_cast<uint32_t>(dv);
+        combine.tileRows = tileRows;
+        combine.outPartial = reinterpret_cast<uint8_t*>(partialO.data_ptr());
+        combine.lsePartial = reinterpret_cast<uint8_t*>(partialLse.data_ptr());
+        combine.out = reinterpret_cast<uint8_t*>(out.data_ptr());
+        combine.lseOut = return_lse ? reinterpret_cast<uint8_t*>(softmaxlse.data_ptr()) : nullptr;
+        if (isTnd) {
+            // TND partials are head-major token contiguous [S, H, T, dv] /
+            // [S, H, T]; out is packed [T, H, dv] and LSE is [H, T].
+            combine.oSplit = static_cast<int64_t>(numHeads) * totalQ * dv;
+            combine.oBatch = 0;
+            combine.oHead = static_cast<int64_t>(totalQ) * dv;
+            combine.oSeq = dv;
+            combine.lSplit = static_cast<int64_t>(numHeads) * totalQ;
+            combine.lBatch = 0;
+            combine.lHead = totalQ;
+            combine.lSeq = 1;
+            combine.outBatch = 0;
+            combine.outSeq = static_cast<int64_t>(numHeads) * dv;
+            combine.outHead = dv;
+            combine.lseOutBatch = 0;
+            combine.lseOutHead = totalQ;
+        } else {
+            // The kernel indexes a partial as bIdx * oBatch + hIdx * oHead + row * oSeq,
+            // so these are the strides of the partials' own [numSplits, B, H, S, dv]
+            // / [numSplits, B, H, S] layout (NOT mha_combine's [numSplits, B, S, H, dv]).
+            combine.oSplit = static_cast<int64_t>(batch) * numHeads * seqlenQ * dv;
+            combine.oBatch = static_cast<int64_t>(numHeads) * seqlenQ * dv;
+            combine.oHead = static_cast<int64_t>(seqlenQ) * dv;
+            combine.oSeq = dv;
+            combine.lSplit = static_cast<int64_t>(batch) * numHeads * seqlenQ;
+            combine.lBatch = static_cast<int64_t>(numHeads) * seqlenQ;
+            combine.lHead = seqlenQ;
+            combine.lSeq = 1;
+            // out is a contiguous BSND block [B, S, H, dv]; LSE is [B, H, S].
+            combine.outBatch = static_cast<int64_t>(seqlenQ) * numHeads * dv;
+            combine.outSeq = static_cast<int64_t>(numHeads) * dv;
+            combine.outHead = dv;
+            combine.lseOutBatch = static_cast<int64_t>(numHeads) * seqlenQ;
+            combine.lseOutHead = seqlenQ;
+        }
+
+        fa_profile::RunAiCore("ascendc_fa_mx_combine", combine.aclStream, combine.launchBlockDim,
+                              {"950/FA3/FAInferMxCombine",
+                               FA_DFX_IN({"out_partial", partialO}, {"lse_partial", partialLse}),
+                               FA_DFX_OUT(out, return_lse ? &softmaxlse : nullptr), forwardAttrs},
+                              [combine] { launch_combine_bf16(combine); });
+    }
+
+    // ── 13. restore TND unused token rows clobbered by combine ─────────────
+    if (restoreTndUnused) {
+        at::Tensor unused;
+        if (!capturing) {
+            const at::Tensor unusedCpu = at::empty({totalQ}, at::device(at::kCPU).dtype(at::kBool));
+            bool* p = unusedCpu.data_ptr<bool>();
+            for (int64_t t = 0; t < totalQ; ++t) {
+                p[t] = true;
+            }
+            for (int64_t b = 0; b < batch; ++b) {
+                const int64_t begin = qOffsets[b];
+                const int64_t end = std::min<int64_t>(begin + qLens[b], totalQ);
+                for (int64_t t = begin; t < end; ++t) {
+                    p[t] = false;
+                }
+            }
+            unused = unusedCpu.to(q.device());
+        } else {
+            const at::Tensor rowsT = at::arange(totalQ, longOpts);
+            at::Tensor used = at::zeros({totalQ}, q.options().dtype(at::kBool));
+            for (int64_t b = 0; b < batch; ++b) {
+                const at::Tensor ge = rowsT >= qOffsetsT[b];
+                const at::Tensor lt = rowsT < (qOffsetsT[b] + qLensT[b]);
+                used = at::logical_or(used, at::logical_and(ge, lt));
+            }
+            unused = at::logical_not(used);
+        }
+        out.copy_(at::where(unused.unsqueeze(1).unsqueeze(2).expand({totalQ, numHeads, dv}), outBackup, out));
+        if (return_lse) {
+            softmaxlse.copy_(at::where(unused.unsqueeze(0).expand({numHeads, totalQ}), lseBackup, softmaxlse));
+        }
+    }
+
+    // ── 14. stream recording ───────────────────────────────────────────────
+    for (const auto& tensor : {qCanon, qScaleCanon, kCanon, kScaleCanon, vCanon, vScaleCanon, seqlenMeta, tokenBase,
+                               out, softmaxlse, partialO, partialLse, mxMetadata, outBackup, lseBackup}) {
         if (tensor.defined()) {
             c10_npu::NPUCachingAllocator::recordStream(tensor.storage().data_ptr(), current);
         }

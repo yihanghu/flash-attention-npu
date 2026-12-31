@@ -59,6 +59,7 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
         int64_t window_size_left, int64_t window_size_right, int64_t attention_chunk, float softcap,
         bool is_rotary_interleaved, std::optional<at::Tensor> scheduler_metadata_, int64_t num_splits,
         std::optional<bool> pack_gqa_, int64_t sm_margin, bool return_softmax_lse, int64_t layout,
+        bool build_scheduler_metadata = false,
         // Native MXFP8 E8M0 block scales (design doc 3.2/10). Appended at the end of the
         // signature so every positional caller and the existing pybind argument order
         // stay valid.
@@ -71,6 +72,8 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
     const c10::OptionalDeviceGuard device_guard(device_of(q));
     auto aclStream = c10_npu::getCurrentNPUStream().stream(false);
     const uint32_t blockDim = platform_ascendc::PlatformAscendCManager::GetInstance()->GetCoreNumAic();
+    TORCH_CHECK(!build_scheduler_metadata || !scheduler_metadata_.has_value(),
+                "cannot request both automatic and supplied scheduler metadata");
 
     // ============================================================
     // 1. dtype + stride sanity
@@ -156,8 +159,10 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
         return FaMxFwd::mx_fwd_host(q, k, v, out_, cu_seqlens_q_, cu_seqlens_k_, seqused_q_, seqused_k_, max_seqlen_q_,
                                     max_seqlen_k_, page_table_, softmax_scale_, is_causal, window_size_left,
                                     window_size_right, softcap, num_splits, return_softmax_lse, scheduler_metadata_,
-                                    layout, mxScaleQ.value(), mxScaleK.value(), mxScaleV.value());
+                                    layout, build_scheduler_metadata, mxScaleQ.value(), mxScaleK.value(),
+                                    mxScaleV.value());
     }
+    TORCH_CHECK(!build_scheduler_metadata, "build_scheduler_metadata is only supported for native MXFP8 (quantMode=2)");
     TORCH_CHECK(q.device().type() == at::kPrivateUse1, "query must be on NPU");
     TORCH_CHECK(k.device() == q.device() && v.device() == q.device(),
                 "query, key and value must be on the same NPU device");

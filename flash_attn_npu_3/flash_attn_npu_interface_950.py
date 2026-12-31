@@ -4,6 +4,7 @@
 import atexit
 import os
 import threading
+import weakref
 from typing import Optional, Tuple, Union
 
 import torch
@@ -73,6 +74,51 @@ _LAYOUT_BNSD = 2
 _QUANT_MODE_NONE = 0
 _QUANT_MODE_TENSORWISE_FP8 = 1
 _QUANT_MODE_MXFP8 = 2
+
+
+# Host-side record of the quantMode every scheduler_metadata was built for.
+#
+# Design doc 10.5 decision 6 requires the host to reject a metadata reused
+# across quantization modes. The recorded mode lives in the device tensor, and
+# reading a device value on the host is illegal while the stream is capturing
+# (aclrtMemcpy 107030), so the mode is remembered here at build time. That keeps
+# the rejection enforceable inside an NPUGraph capture, where the C++ check has
+# to skip the device read.
+_METADATA_MODES = {}
+
+
+def _record_metadata_mode(metadata, quant_mode):
+    """Remember the quantization mode a metadata tensor was built for."""
+    if metadata is None:
+        return
+    if len(_METADATA_MODES) > 256:
+        for key in [k for k, (ref, _) in _METADATA_MODES.items() if ref() is None]:
+            del _METADATA_MODES[key]
+    _METADATA_MODES[metadata.data_ptr()] = (weakref.ref(metadata), int(quant_mode))
+
+
+def _check_metadata_mode(metadata, quant_mode):
+    """Reject a scheduler_metadata built for another quantization mode."""
+    if metadata is None:
+        return
+    entry = _METADATA_MODES.get(metadata.data_ptr())
+    if entry is not None:
+        ref, recorded = entry
+        if ref() is metadata:
+            if recorded != quant_mode:
+                raise RuntimeError(
+                    f"scheduler_metadata was built for quantMode={recorded} but this forward "
+                    f"runs quantMode={quant_mode}: the two schedules are not interchangeable "
+                    "(design doc 10.5 decision 6)"
+                )
+            return
+        _METADATA_MODES.pop(metadata.data_ptr(), None)
+    if torch.npu.is_current_stream_capturing():
+        raise RuntimeError(
+            "scheduler_metadata was not produced by get_scheduler_metadata, so its recorded "
+            "quantMode cannot be verified while the current stream is capturing "
+            "(design doc 10.5 decision 6)"
+        )
 
 
 def _is_e8m0_scale(scale):
@@ -532,11 +578,14 @@ def _flash_attn_forward_impl(
     mx_scale_q: Optional[torch.Tensor] = None,
     mx_scale_k: Optional[torch.Tensor] = None,
     mx_scale_v: Optional[torch.Tensor] = None,
+    build_scheduler_metadata: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     if use_mask_context:
         attn_mask, attn_mask_packed_keep = _read_mask_context()
     quant_mode = _quant_mode(q, q_descale, k_descale, v_descale, mx_scale_q, mx_scale_k, mx_scale_v)
     native_mx = quant_mode == _QUANT_MODE_MXFP8
+    if native_mx:
+        _check_metadata_mode(scheduler_metadata, quant_mode)
     if cu_seqlens_q is not None:
         _validate_varlen_query(q, cu_seqlens_q, max_seqlen_q=max_seqlen_q)
     if attn_mask is not None or attn_mask_packed_keep is not None:
@@ -559,15 +608,6 @@ def _flash_attn_forward_impl(
         native_fwd = flash_attn_npu_3_950.tree_fwd
         mask_args = (attn_mask, attn_mask_packed_keep, auto_kv_metadata)
     else:
-        if native_mx:
-            if scheduler_metadata is not None:
-                raise NotImplementedError(
-                    "native MXFP8 on 950 backend (v3) Phase A does not support scheduler_metadata"
-                )
-            if num_splits not in (0, 1):
-                raise NotImplementedError(
-                    "native MXFP8 on 950 backend (v3) Phase A does not support num_splits > 1"
-                )
         native_fwd = flash_attn_npu_3_950.fwd
         mask_args = ()
     q, k, v = _prepare_forward_qkv(
@@ -619,6 +659,7 @@ def _flash_attn_forward_impl(
 
     if not mask_args:
         fwd_kwargs = {
+            "build_scheduler_metadata": build_scheduler_metadata,
             "mx_scale_q": mx_scale_q,
             "mx_scale_k": mx_scale_k,
             "mx_scale_v": mx_scale_v,
@@ -741,6 +782,7 @@ def _flash_attn_forward_fake(
     mx_scale_q=None,
     mx_scale_k=None,
     mx_scale_v=None,
+    build_scheduler_metadata=False,
 ):
     is_varlen_q = cu_seqlens_q is not None
     if is_varlen_q:
@@ -1268,7 +1310,7 @@ def _get_scheduler_metadata_op(
     quant_mode: int = 0,
     cu_seqlens_q: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    return flash_attn_npu_3_950.get_scheduler_metadata(
+    metadata = flash_attn_npu_3_950.get_scheduler_metadata(
         batch_size,
         max_seqlen_q,
         num_heads_q,
@@ -1288,6 +1330,11 @@ def _get_scheduler_metadata_op(
         quant_mode,
         cu_seqlens_q,
     )
+    # Record provenance here rather than in the Python wrappers: torch.compile
+    # captures this custom op and calls its implementation at replay time, so
+    # recording in the op body also covers compiled metadata.
+    _record_metadata_mode(metadata, quant_mode)
+    return metadata
 
 
 @_torch_register_fake_wrapper("flash_attn_npu_3_950::_get_scheduler_metadata")
@@ -1311,14 +1358,15 @@ def _get_scheduler_metadata_fake(
     quant_mode: int = 0,
     cu_seqlens_q: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    ctx = torch.library.get_ctx()
-    metadata_size = ctx.new_dynamic_size()
+    # The metadata is an opaque FAInferTilingData plus the (batch + 1) int32
+    # KV lengths buffer; its size is a static function of batch_size, so keep
+    # the custom op in the graph instead of allocating a dynamic output size.
     kv_lengths = cache_seqlens if cache_seqlens is not None else cu_seqlens_k
     if kv_lengths is None:
         raise ValueError("cache_seqlens or cu_seqlens_k is required")
 
     return torch.empty(
-        (metadata_size,),
+        (5240 + (batch_size + 1) * 4,),
         dtype=torch.uint8,
         device=kv_lengths.device,
     )
@@ -1346,6 +1394,7 @@ def get_scheduler_metadata(
     num_splits=0,  # Can be tuned for speed
     pack_gqa=None,  # Can be tuned for speed
     sm_margin=0,  # Can be tuned if some SMs are used for communication
+    quant_mode: Optional[int] = None,
 ):
     """Precompute AICPU scheduler metadata (tiling + kvCum) on Ascend 950.
 
@@ -1367,8 +1416,10 @@ def get_scheduler_metadata(
         headdim_v = headdim
     if qkv_dtype not in (torch.float16, torch.bfloat16, torch.float8_e4m3fn):
         raise ValueError("qkv_dtype must be FP16, BF16 or FP8_E4M3FN")
-    quant_mode = (
-        _QUANT_MODE_TENSORWISE_FP8 if qkv_dtype == torch.float8_e4m3fn else _QUANT_MODE_NONE
+    recorded_mode = (
+        (_QUANT_MODE_TENSORWISE_FP8 if qkv_dtype == torch.float8_e4m3fn else _QUANT_MODE_NONE)
+        if quant_mode is None
+        else quant_mode
     )
     if cu_seqlens_k_new is not None or max_seqlen_k_new:
         raise ValueError("Ascend 950 does not support append-KV (cu_seqlens_k_new)")
@@ -1395,7 +1446,7 @@ def get_scheduler_metadata(
         max_seqlen_k,
         window_size[0],
         window_size[1],
-        quant_mode,
+        recorded_mode,
         cu_seqlens_q,
     )
     return scheduler_metadata
@@ -1423,6 +1474,8 @@ def _training_forward(
     mx_scale_q=None,
     mx_scale_k=None,
     mx_scale_v=None,
+    num_splits=1,
+    build_scheduler_metadata=False,
 ):
     if seqused_k is None and cu_seqlens_q is None:
         kv_seqlen = k.shape[2] if layout == _LAYOUT_BNSD else k.shape[1]
@@ -1465,7 +1518,7 @@ def _training_forward(
         softcap,
         True,
         scheduler_metadata,
-        1,
+        num_splits,
         None,
         0,
         True,  # return_softmax_lse (needed by the backward)
@@ -1473,6 +1526,7 @@ def _training_forward(
         mx_scale_q=mx_scale_q,
         mx_scale_k=mx_scale_k,
         mx_scale_v=mx_scale_v,
+        build_scheduler_metadata=build_scheduler_metadata,
     )
 
 
@@ -1508,15 +1562,19 @@ class FlashAttnFunc(torch.autograd.Function):
             raise NotImplementedError(
                 "Ascend950 v3 training scaffold does not support attention_chunk"
             )
-        if num_splits not in (0, 1) or pack_gqa not in (None, False) or sm_margin != 0:
-            raise NotImplementedError(
-                "Ascend950 v3 training scaffold does not support split/pack/sm tuning"
-            )
         if softmax_scale is None:
             softmax_scale = q.shape[-1] ** (-0.5)
         quant_mode = _quant_mode(
             q, q_descale, k_descale, v_descale, mx_scale_q, mx_scale_k, mx_scale_v
         )
+        if (
+            (num_splits not in (0, 1) and quant_mode != _QUANT_MODE_MXFP8)
+            or pack_gqa not in (None, False)
+            or sm_margin != 0
+        ):
+            raise NotImplementedError(
+                "Ascend950 v3 training scaffold does not support split/pack/sm tuning"
+            )
 
         # get_scheduler_metadata only takes numbers and reads them as BSND, so the sizes
         # below come from the pre-detection shapes; BNSD only re-views the same storage.
@@ -1548,7 +1606,7 @@ class FlashAttnFunc(torch.autograd.Function):
                 mx_scale_k=mx_scale_k,
                 mx_scale_v=mx_scale_v,
             )
-        if scheduler_metadata is None and quant_mode != _QUANT_MODE_MXFP8:
+        if scheduler_metadata is None:
             meta_cache_seqlens = torch.full(
                 (batch_size,), seqlen_k, dtype=torch.int32, device=q.device
             )
@@ -1566,6 +1624,7 @@ class FlashAttnFunc(torch.autograd.Function):
                 window_size=window_size,
                 has_softcap=softcap > 0.0,
                 num_splits=num_splits,
+                quant_mode=quant_mode,
             )
 
         out, softmax_lse = _training_forward(
@@ -1588,6 +1647,8 @@ class FlashAttnFunc(torch.autograd.Function):
             mx_scale_q=mx_scale_q,
             mx_scale_k=mx_scale_k,
             mx_scale_v=mx_scale_v,
+            num_splits=num_splits,
+            build_scheduler_metadata=False,
         )
         ctx.quant_mode = quant_mode
         ctx.save_for_backward(q, k, v, out, softmax_lse)
@@ -1670,15 +1731,19 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             raise NotImplementedError(
                 "Ascend950 v3 training scaffold does not support attention_chunk"
             )
-        if num_splits not in (0, 1) or pack_gqa not in (None, False) or sm_margin != 0:
-            raise NotImplementedError(
-                "Ascend950 v3 training scaffold does not support split/pack/sm tuning"
-            )
         if softmax_scale is None:
             softmax_scale = q.shape[-1] ** (-0.5)
         quant_mode = _quant_mode(
             q, q_descale, k_descale, v_descale, mx_scale_q, mx_scale_k, mx_scale_v
         )
+        if (
+            (num_splits not in (0, 1) and quant_mode != _QUANT_MODE_MXFP8)
+            or pack_gqa not in (None, False)
+            or sm_margin != 0
+        ):
+            raise NotImplementedError(
+                "Ascend950 v3 training scaffold does not support split/pack/sm tuning"
+            )
 
         seqused_q = _maybe_contiguous(seqused_q)
         seqused_k = _maybe_contiguous(seqused_k)
@@ -1693,7 +1758,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
         )
         # The packed varlen query (cu_seqlens_q present) is always TND, never BNSD.
         layout = _LAYOUT_TND
-        if scheduler_metadata is None and quant_mode != _QUANT_MODE_MXFP8:
+        if scheduler_metadata is None:
             scheduler_metadata = _get_scheduler_metadata_op(
                 cu_seqlens_q.numel() - 1,
                 max_seqlen_q,
@@ -1737,6 +1802,8 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             mx_scale_q=mx_scale_q,
             mx_scale_k=mx_scale_k,
             mx_scale_v=mx_scale_v,
+            num_splits=num_splits,
+            build_scheduler_metadata=False,
         )
         ctx.quant_mode = quant_mode
         ctx.save_for_backward(
@@ -2029,14 +2096,6 @@ def flash_attn_with_kvcache(
             raise NotImplementedError(
                 "native MXFP8 on 950 backend (v3) Phase A does not support rotary embedding"
             )
-        if scheduler_metadata is not None:
-            raise NotImplementedError(
-                "native MXFP8 on 950 backend (v3) Phase A does not support scheduler_metadata"
-            )
-        if num_splits not in (0, 1):
-            raise NotImplementedError(
-                "native MXFP8 on 950 backend (v3) Phase A does not support num_splits > 1"
-            )
     attn_mask, attn_mask_packed_keep, use_mask_context = _get_custom_masks()
     if attn_mask is not None or attn_mask_packed_keep is not None:
         validate_cache(
@@ -2102,7 +2161,7 @@ def flash_attn_with_kvcache(
         and max_seqlen_q <= 16
     )
     empty_query = cu_seqlens_q is not None and q.shape[0] == 0 and max_seqlen_q == 0
-    use_host_tiling = num_splits > 1 or fp8_decode or empty_query or native_mx
+    use_host_tiling = num_splits > 1 or fp8_decode or empty_query
     auto_kv_metadata = False
     if scheduler_metadata is None and not use_host_tiling:
         # Only caller-supplied metadata is unsupported for a masked non-paged cache.
@@ -2130,7 +2189,11 @@ def flash_attn_with_kvcache(
         else:
             page_size = None
             max_blocks = None
-        if cache_seqlens is not None and (out_transposed or window_size[0] >= 0):
+        if (
+            cache_seqlens is not None
+            and (out_transposed or window_size[0] >= 0)
+            and not (native_mx and torch.npu.is_current_stream_capturing())
+        ):
             max_seqlen_k_bound = int(cache_seqlens.max().item())
             # BNSD gives every head a max_q_seqlen-wide KV plane, so the per-batch KV
             # lengths must fit the allocated sequence dim. The host tiler enforces the
@@ -2163,6 +2226,7 @@ def flash_attn_with_kvcache(
             window_size=window_size,
             has_softcap=softcap > 0.0,
             num_splits=num_splits,
+            quant_mode=quant_mode,
         )
     forward = _flash_attn_forward
     if (
@@ -2253,8 +2317,20 @@ def _flash_attn_combine_op(
     lse_partial: torch.Tensor,
     out: torch.Tensor,
     out_dtype: Optional[torch.dtype],
+    cu_seqlens: Optional[torch.Tensor] = None,
+    seqused: Optional[torch.Tensor] = None,
+    return_lse: bool = True,
 ) -> torch.Tensor:
-    return flash_attn_npu_3_950.fwd_combine(out_partial, lse_partial, out, out_dtype)[1]
+    result = flash_attn_npu_3_950.fwd_combine(
+        out_partial,
+        lse_partial,
+        out,
+        out_dtype,
+        cu_seqlens,
+        seqused,
+        return_lse,
+    )
+    return result[1] if return_lse else torch.empty(0, dtype=torch.float32, device=result[0].device)
 
 
 @_torch_register_fake_wrapper("flash_attn_npu_3_950_C::_flash_attn_combine")
@@ -2263,8 +2339,13 @@ def _flash_attn_combine_fake(
     lse_partial: torch.Tensor,
     out: torch.Tensor,
     out_dtype: Optional[torch.dtype],
+    cu_seqlens: Optional[torch.Tensor] = None,
+    seqused: Optional[torch.Tensor] = None,
+    return_lse: bool = True,
 ) -> torch.Tensor:
     is_dense = out_partial.dim() == 5
+    if not return_lse:
+        return torch.empty(0, dtype=torch.float32, device=out.device)
     lse_shape = (
         (out_partial.shape[1], out_partial.shape[2], out_partial.shape[3])
         if is_dense
@@ -2273,7 +2354,15 @@ def _flash_attn_combine_fake(
     return torch.empty(lse_shape, dtype=torch.float32, device=out.device)
 
 
-def flash_attn_combine(out_partial, lse_partial, out=None, out_dtype=None):
+def flash_attn_combine(
+    out_partial,
+    lse_partial,
+    out=None,
+    out_dtype=None,
+    cu_seqlens=None,
+    seqused=None,
+    return_lse=True,
+):
     """Merge split-KV partial attention outputs (Ascend 950 backend).
 
     See ``flash_attn_npu_3.flash_attn_combine`` for the full contract; this
@@ -2287,5 +2376,7 @@ def flash_attn_combine(out_partial, lse_partial, out=None, out_dtype=None):
             else out_partial.shape[1:2] + out_partial.shape[2:4]
         )
         out = torch.empty(out_shape, dtype=output_dtype, device=out_partial.device)
-    lse = _flash_attn_combine_op(out_partial, lse_partial, out, out_dtype)
-    return out, lse
+    lse = _flash_attn_combine_op(
+        out_partial, lse_partial, out, out_dtype, cu_seqlens, seqused, return_lse
+    )
+    return out, lse if return_lse else None

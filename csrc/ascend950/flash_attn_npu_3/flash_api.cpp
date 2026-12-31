@@ -44,6 +44,24 @@ static at::Tensor GetSchedulerMetadataImpl(FAMetadataArgs args, const at::Tensor
     return meta;
 }
 
+namespace FaMxFwd {
+at::Tensor mx_build_scheduler_metadata(FAMetadataArgs args, const at::Tensor& kvLengths,
+                                       const std::optional<at::Tensor>& qLengths, const char* kv_name,
+                                       const char* q_name)
+{
+    // Native MXFP8 self-schedules from MxFwdArgs; the metadata still goes
+    // through the shared AICPU entry (quantMode = 2, no runtime tiling buffer)
+    // so its provenance byte and auto-FlashDecode policy match the BF16 path.
+    return GetSchedulerMetadataImpl(
+        args, kvLengths, qLengths, kv_name, q_name,
+        FA_DFX_ATTRS({"quant_mode", args.quantMode}, {"max_seqlen_q", args.maxQSeqlen}, {"nheads", args.numHeads},
+                     {"nheads_kv", args.numHeadsK}, {"headdim", args.embeddingSize}, {"headdim_v", args.embeddingSizeV},
+                     {"causal", args.maskType == 1U},
+                     {"window_size", fa_profile::WindowSize{args.windowSizeLeft, args.windowSizeRight}},
+                     {"num_splits", args.numSplits}));
+}
+} // namespace FaMxFwd
+
 at::Tensor get_scheduler_metadata(int64_t batch_size, int64_t max_seqlen_q, int64_t num_heads_q, int64_t num_heads_kv,
                                   int64_t headdim, int64_t headdim_v, std::optional<at::Tensor> cache_seqlens,
                                   std::optional<at::Tensor> seqlens_q, std::optional<at::Tensor> cu_seqlens_k,
@@ -53,11 +71,11 @@ at::Tensor get_scheduler_metadata(int64_t batch_size, int64_t max_seqlen_q, int6
 {
     TORCH_CHECK(batch_size > 0, "batch size must be positive");
     TORCH_CHECK(num_heads_q % num_heads_kv == 0, "Number of heads in key/value must divide number of heads in query");
-    TORCH_CHECK(num_splits == 0 || num_splits == 1, "950 backend (v3) only supports num_splits=0 or 1");
+    // Native MXFP8 (quant_mode=2) accepts the full [0, blockDim] split range;
+    // BF16 / tensorwise FP8 keep the legacy 0/1 restriction.
+    TORCH_CHECK(quant_mode == kQuantModeMxFp8 || num_splits == 0 || num_splits == 1,
+                "950 backend (v3) only supports num_splits=0 or 1");
     // Tri-state wire value: 0 = none, 1 = tensorwise FP8, 2 = native MXFP8.
-    // MX metadata is fully supported here even though mha_fwd cannot launch an
-    // MX kernel instance yet, so scheduling for MX can be prepared and tested
-    // ahead of M2.
     TORCH_CHECK(quant_mode == kQuantModeNone || quant_mode == kQuantModeTensorwiseFp8 || quant_mode == kQuantModeMxFp8,
                 "unsupported quantization mode");
     TORCH_CHECK(quant_mode != kQuantModeTensorwiseFp8 || (headdim == 128 && headdim_v == 128),
@@ -89,6 +107,10 @@ at::Tensor get_scheduler_metadata(int64_t batch_size, int64_t max_seqlen_q, int6
     }
 
     const uint32_t blockDim = platform_ascendc::PlatformAscendCManager::GetInstance()->GetCoreNumAic();
+    if (quant_mode == kQuantModeMxFp8) {
+        TORCH_CHECK(num_splits >= 0 && num_splits <= static_cast<int64_t>(blockDim),
+                    "950 backend (v3) requires num_splits in [0, ", blockDim, "]");
+    }
     const uint32_t ps = page_size.has_value() ? static_cast<uint32_t>(page_size.value()) : 128;
 
     FAMetadataArgs args{};
@@ -360,6 +382,7 @@ PYBIND11_MODULE(flash_attn_npu_3_950, m)
           py::arg("is_causal"), py::arg("window_size_left"), py::arg("window_size_right"), py::arg("attention_chunk"),
           py::arg("softcap"), py::arg("is_rotary_interleaved"), py::arg("scheduler_metadata"), py::arg("num_splits"),
           py::arg("pack_gqa"), py::arg("sm_margin"), py::arg("return_softmax_lse"), py::arg("layout"),
+          py::arg("build_scheduler_metadata") = false,
           // Native MXFP8 E8M0 block scales (optional; appended at the end).
           py::arg("mx_scale_q") = py::none(), py::arg("mx_scale_k") = py::none(), py::arg("mx_scale_v") = py::none());
     // Deprecated and no longer maintained.
