@@ -320,7 +320,7 @@ __aicore__ inline void MxFwdBody(const MxFwdArgs& a)
         gDirectMeta.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(a.directMetaAddr));
     }
 
-    BlockQkMatmulMx qk(resource, l1Plan, ubPlan, qRows, kvTile, dqkPad);
+    BlockQkMatmulMxT qk(resource, l1Plan, ubPlan, qRows, kvTile, dqkPad);
     BlockPvMatmulMx pv(resource, l1Plan, ubPlan, qRows, kvTile, dvPad);
 
     // Every L1P P stage starts free. The counters are never re-seeded: each tile
@@ -722,6 +722,7 @@ __aicore__ inline void MxFwdBody(const MxFwdArgs& a)
             }
             ++exec;
         }
+        softmax.DrainPendingO();
 
         // Rows this sub-core owns inside this Q tile.
         //

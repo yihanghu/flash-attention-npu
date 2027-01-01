@@ -144,6 +144,12 @@ using CopyL1ToL0BFromNz = Catlass::Gemm::Tile::TileCopyTla<ArchTag, TensorL1Nz, 
 // writes mSize/2 rows into each sub-core's own UB at the same logical base.
 using CopyL0CToUbSplitM = Catlass::Gemm::Tile::CopyL0CToUBTla<ArchTag, TensorL0C, TensorUbAccRow,
                                                               Catlass::Gemm::Tile::CopyL0CToUBMode::SPLIT_M>;
+// SPLIT_N: sub-core 0 owns cols [0, n/2) and sub-core 1 cols [n/2, n) of the
+// destination tile, written row-major into each sub-core's own UB. The dst
+// tensor carries the full [kvTile][qRows] origin shape but a half-width row
+// stride (qRows / 2), because each AIV receives only its half contiguously.
+using CopyL0CToUbSplitN = Catlass::Gemm::Tile::CopyL0CToUBTla<ArchTag, TensorL0C, TensorUbAccRow,
+                                                              Catlass::Gemm::Tile::CopyL0CToUBMode::SPLIT_N>;
 
 // LayoutTagL1A is zN for both matmuls, so disableGemv stays true.
 using Mmad = Catlass::Gemm::Tile::TileMmadTla<ArchTag, ElementData, TagZn>;

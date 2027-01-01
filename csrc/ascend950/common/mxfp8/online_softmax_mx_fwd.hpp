@@ -99,15 +99,98 @@ struct MxStoreTarget {
 // subRows in {16, 32, 64} and kvGroups = 4. The constructor asserts these, so
 // the VF bodies below can keep the geometry fixed.
 
-// scale -> softcap -> mask -> rowmax / alpha / running max -> p -> rowsum.
-//
-// The order matches production exactly: the mask is added AFTER the scale and
-// the softcap, so a masked column ends at ~-3e38 and exp() of it is exactly 0.
-// The loop is branch-free on purpose: the mask range is derived with scalar
-// arithmetic and applied with vector predicates, so the vector thread keeps a
-// hardware VLOOP and the per-row max / sum reductions are packed with
-// StoreUnAlign. The online update (m_new, alpha, rowSum) is done once per tile
-// across all rows as two vector operations instead of once per row.
+// Scratch layout inside the unused reduction scratch slice (redTmp). All
+// offsets are 32 B aligned; the largest consumer (P staging) needs 2048 B.
+constexpr uint32_t kMxScratchPGather = 0U;        // 256 B uint8 gather pattern
+constexpr uint32_t kMxScratchScaleGather = 256U;  // 256 B uint8 gather pattern
+constexpr uint32_t kMxScratchGroupAmax = 512U;    // 4 x 64 fp32 group amax
+constexpr uint32_t kMxScratchTempScale = 1536U;   // 4 x 64 uint8 E8M0 bytes
+constexpr uint32_t kMxScratchRecip = 1792U;       // legacy row-major reciprocal slot (unused by fused)
+constexpr uint32_t kMxScratchTempP = 2816U;       // per-group packed P blocks
+constexpr uint32_t kMxScratchTempPStride = 2048U; // per-group tempP stride (64 rows * 32 kv)
+constexpr uint32_t kMxScratchBytes = 2816U + 4U * 2048U;
+
+// Build the two byte-gather patterns once per launch:
+//   pGather:      output byte q = 4*p+t reads tempP[(p&7)*32 + (p>>3)*4 + t],
+//                 turning the vsstb-packed [rowBlock][j][rowIn8][kin] layout
+//                 into contiguous [row][32 kv] rows.
+//   scaleGather:  output byte q = 4*p+t maps the per-group [g][row] scale
+//                 bytes into the A-side zZ fractal byte order.
+__simd_vf__ inline void MxInitPatternsVf(__ubuf__ uint8_t* scratch)
+{
+    using namespace AscendC::MicroAPI;
+    MaskReg full = CreateMask<float, MaskPattern::ALL>();
+    MaskReg fullB8 = CreateMask<uint8_t, MaskPattern::ALL>();
+
+    RegTensor<int32_t> pI;
+    Arange<int32_t>(pI, static_cast<int32_t>(0));
+    RegTensor<uint32_t>& p = (RegTensor<uint32_t>&)pI;
+    RegTensor<uint32_t> mask7;
+    RegTensor<uint32_t> mask1;
+    Duplicate(mask7, static_cast<uint32_t>(7U), full);
+    Duplicate(mask1, static_cast<uint32_t>(1U), full);
+
+    // pGather: base = (p & 7) * 32 + (p >> 3) * 4; bytes base + 0..3.
+    RegTensor<uint32_t> pLo;
+    RegTensor<uint32_t> pHi;
+    And(pLo, p, mask7, full);
+    ShiftLefts(pLo, pLo, static_cast<int16_t>(5), full);
+    ShiftRights(pHi, p, static_cast<int16_t>(3), full);
+    ShiftLefts(pHi, pHi, static_cast<int16_t>(2), full);
+    RegTensor<uint32_t> pBase;
+    Add(pBase, pLo, pHi, full);
+    RegTensor<uint32_t> b1;
+    RegTensor<uint32_t> b2;
+    RegTensor<uint32_t> b3;
+    RegTensor<uint32_t> pPacked;
+    Adds(b1, pBase, static_cast<uint32_t>(1U), full);
+    Adds(b2, pBase, static_cast<uint32_t>(2U), full);
+    Adds(b3, pBase, static_cast<uint32_t>(3U), full);
+    ShiftLefts(b1, b1, static_cast<int16_t>(8), full);
+    ShiftLefts(b2, b2, static_cast<int16_t>(16), full);
+    ShiftLefts(b3, b3, static_cast<int16_t>(24), full);
+    Or(pPacked, pBase, b1, full);
+    Or(pPacked, pPacked, b2, full);
+    Or(pPacked, pPacked, b3, full);
+    StoreAlign<uint8_t>(scratch + kMxScratchPGather, (RegTensor<uint8_t>&)pPacked, fullB8);
+
+    // scaleGather: C = ((p>>3)&1)*128 + (p>>4)*16 + (p&7)*2;
+    // bytes [C, C+64, C+1, C+65].
+    RegTensor<uint32_t> sBit0;
+    RegTensor<uint32_t> sBit1;
+    RegTensor<uint32_t> sLow;
+    RegTensor<uint32_t> cBase;
+    ShiftRights(sBit0, p, static_cast<int16_t>(3), full);
+    And(sBit0, sBit0, mask1, full);
+    ShiftLefts(sBit0, sBit0, static_cast<int16_t>(7), full);
+    ShiftRights(sBit1, p, static_cast<int16_t>(4), full);
+    ShiftLefts(sBit1, sBit1, static_cast<int16_t>(4), full);
+    And(sLow, p, mask7, full);
+    ShiftLefts(sLow, sLow, static_cast<int16_t>(1), full);
+    Add(cBase, sBit0, sBit1, full);
+    Add(cBase, cBase, sLow, full);
+    RegTensor<uint32_t> c64;
+    RegTensor<uint32_t> c1;
+    RegTensor<uint32_t> c65;
+    RegTensor<uint32_t> sPacked;
+    Adds(c64, cBase, static_cast<uint32_t>(64U), full);
+    Adds(c1, cBase, static_cast<uint32_t>(1U), full);
+    Adds(c65, cBase, static_cast<uint32_t>(65U), full);
+    ShiftLefts(c64, c64, static_cast<int16_t>(8), full);
+    ShiftLefts(c1, c1, static_cast<int16_t>(16), full);
+    ShiftLefts(c65, c65, static_cast<int16_t>(24), full);
+    Or(sPacked, cBase, c64, full);
+    Or(sPacked, sPacked, c1, full);
+    Or(sPacked, sPacked, c65, full);
+    StoreAlign<uint8_t>(scratch + kMxScratchScaleGather, (RegTensor<uint8_t>&)sPacked, fullB8);
+}
+
+// Transposed online softmax: one vector lane owns one query row, and S is
+// kv-major [kvTile=128][subRows]. Pass 1 applies scale -> softcap -> mask and
+// keeps the running max per lane; Pass 2 computes p = exp(s - m_new) per group
+// of 32 kv positions and its per-row sum and group amax. The arithmetic order
+// matches the row-major production path; only the reduction tree changed from
+// per-row Reduce to a sequential lane-wise loop over 128 kv positions.
 //
 // kMaskMode: 0 = whole tile visible for every active row, 1 = causal
 // (window-left unlimited, window-right 0), 2 = general length/window mask.
@@ -119,47 +202,42 @@ enum class MxMaskMode : uint32_t {
 
 template <bool kSoftcap, uint32_t kMaskMode>
 __simd_vf__ inline void MxSoftmaxVf(__ubuf__ float* sStage, __ubuf__ float* rowMax, __ubuf__ float* rowSum,
-                                    __ubuf__ float* alphaUb, __ubuf__ float* scratch, uint32_t absRowBase,
+                                    __ubuf__ float* alphaUb, __ubuf__ uint8_t* scratch, uint32_t absRowBase,
                                     uint32_t kvColStart, int32_t qLen, int32_t kvLen, int32_t windowLeft,
                                     int32_t windowRight, float scale, float softcap, uint32_t subRows,
                                     uint32_t activeRows, uint32_t rowsPerHead = 0U)
 {
     using namespace AscendC::MicroAPI;
-    constexpr int32_t kKvTile = 128;
-    MaskReg full = CreateMask<float, MaskPattern::ALL>();
-    RegTensor<int32_t> colIdx0;
-    RegTensor<int32_t> colIdx1;
-    Arange<int32_t>(colIdx0, static_cast<int32_t>(0));
-    Arange<int32_t>(colIdx1, static_cast<int32_t>(64));
-    MaskReg low32;
-    MaskReg high32;
-    Compares<int32_t, AscendC::CMPMODE::LT>(low32, colIdx0, static_cast<int32_t>(32), full);
-    Compares<int32_t, AscendC::CMPMODE::GE>(high32, colIdx0, static_cast<int32_t>(32), full);
-
-    // Scratch layout inside the unused wide chunk slice:
-    //   [newMax: subRows] [newSum: subRows] [quantAbs: 4 * subRows]
-    // The quantAbs block holds four 32-element group amaxes per row for every
-    // 16-row fractal in the L1 scale layout order (64 floats per fractal).
-    __ubuf__ float* newMax = scratch;
-    __ubuf__ float* newSum = scratch + subRows;
-    __ubuf__ float* quantAbsAll = scratch + 2U * subRows;
-
-    RegTensor<float> zeroReg;
-    Duplicate(zeroReg, 0.0f, full);
-    RegTensor<float> maskValueReg;
-    if constexpr (kMaskMode != 0U) {
-        Duplicate(maskValueReg, FaMx::kMaskValue, full);
-    }
-    const uint32_t quantFloats = subRows * 4U;
-    for (uint32_t off = 0U; off < quantFloats; off += 64U) {
-        StoreAlign(quantAbsAll + off, zeroReg, full);
-    }
-
     if (activeRows == 0U) {
         return;
     }
+    MaskReg full = CreateMask<float, MaskPattern::ALL>();
+    uint32_t subCnt = subRows;
+    MaskReg mSub = UpdateMask<float>(subCnt);
     uint32_t active = activeRows;
     MaskReg mActive = UpdateMask<float>(active);
+    __ubuf__ float* groupAmax = reinterpret_cast<__ubuf__ float*>(scratch + kMxScratchGroupAmax);
+
+    // Per-lane token index inside the batch (physical fused rows wrap modulo
+    // rowsPerHead, matching the old scalar fusedTok counter).
+    RegTensor<int32_t> token;
+    Arange<int32_t>(token, static_cast<int32_t>(absRowBase));
+    if (rowsPerHead > 0U) {
+        if (rowsPerHead == 1U) {
+            Duplicate(token, static_cast<int32_t>(0), full);
+        } else {
+            RegTensor<int32_t> divisor;
+            RegTensor<int32_t> quotient;
+            RegTensor<int32_t> product;
+            Duplicate(divisor, static_cast<int32_t>(rowsPerHead), full);
+            Div(quotient, token, divisor, full);
+            Mul(product, quotient, divisor, full);
+            Sub(token, token, product, full);
+        }
+    }
+
+    RegTensor<float> maskValueReg;
+    Duplicate(maskValueReg, FaMx::kMaskValue, full);
 
     int32_t loLimit = 0;
     int32_t hiLimit = 0;
@@ -171,224 +249,234 @@ __simd_vf__ inline void MxSoftmaxVf(__ubuf__ float* sStage, __ubuf__ float* rowM
     const int32_t centerBase = kvLen - qLen;
     const int32_t colStartI = static_cast<int32_t>(kvColStart);
 
-    // ── Pass 1: scale (+ softcap) + mask + per-row max ─────────────────────
-    __ubuf__ float* newMaxStart = newMax;
-    __ubuf__ float* newMaxPtr = newMax;
-    UnalignRegForStore maxUreg;
-    // Fused GQA heads pack headFusion * qLen rows into one tile as
-    // hl * rowsPerHead + token; the mask uses the token index, not the physical
-    // row. Keep a running token counter so the hot loop avoids per-row modulo.
-    const bool fusedRows = rowsPerHead > 0U;
-    int32_t fusedTok = 0;
-    if (fusedRows) {
-        fusedTok = static_cast<int32_t>(absRowBase % rowsPerHead);
+    // ── Pass 1: scale (+ softcap) + mask + lane-wise running max ───────────
+    // Eight independent max chains hide the vector ALU latency; a single
+    // 128-deep dependent chain left the pipe stalled on every tile.
+    constexpr float kNegInf = -std::numeric_limits<float>::max();
+    RegTensor<float> t0, t1, t2, t3, t4, t5, t6, t7;
+    Duplicate(t0, kNegInf, full);
+    Duplicate(t1, kNegInf, full);
+    Duplicate(t2, kNegInf, full);
+    Duplicate(t3, kNegInf, full);
+    Duplicate(t4, kNegInf, full);
+    Duplicate(t5, kNegInf, full);
+    Duplicate(t6, kNegInf, full);
+    Duplicate(t7, kNegInf, full);
+#define MX_P1_STEP(KOFF, ACC)                                                                                          \
+    do {                                                                                                               \
+        const uint32_t k_ = kb + (KOFF);                                                                               \
+        __ubuf__ float* sRow_ = sStage + k_ * subRows;                                                                 \
+        RegTensor<float> sv_;                                                                                          \
+        LoadAlign(sv_, sRow_);                                                                                         \
+        Muls(sv_, sv_, scale, full);                                                                                   \
+        if constexpr (kSoftcap) {                                                                                      \
+            RegTensor<float> e_;                                                                                       \
+            RegTensor<float> den_;                                                                                     \
+            Mins(sv_, sv_, 17.6f, full);                                                                               \
+            Exp(e_, sv_, full);                                                                                        \
+            Adds(den_, e_, 1.0f, full);                                                                                \
+            Adds(e_, e_, -1.0f, full);                                                                                 \
+            Muls(e_, e_, softcap, full);                                                                               \
+            Div(sv_, e_, den_, full);                                                                                  \
+        }                                                                                                              \
+        if constexpr (kMaskMode != 0U) {                                                                               \
+            const int32_t colAbs_ = colStartI + static_cast<int32_t>(k_);                                              \
+            MaskReg vis_;                                                                                              \
+            if constexpr (kMaskMode == 1U) {                                                                           \
+                Compares<int32_t, AscendC::CMPMODE::GE>(vis_, token, colAbs_ - centerBase, full);                      \
+            } else {                                                                                                   \
+                const int32_t thrLoRaw_ = colAbs_ - centerBase - hiLimit;                                              \
+                const int32_t thrHiRaw_ = colAbs_ - centerBase + loLimit;                                              \
+                const int32_t thrLo_ = (colAbs_ > kvLast) ? 1 : thrLoRaw_;                                             \
+                const int32_t thrHi_ = (colAbs_ > kvLast) ? 0 : thrHiRaw_;                                             \
+                MaskReg ge_;                                                                                           \
+                MaskReg le_;                                                                                           \
+                Compares<int32_t, AscendC::CMPMODE::GE>(ge_, token, thrLo_, full);                                     \
+                Compares<int32_t, AscendC::CMPMODE::LE>(le_, token, thrHi_, full);                                     \
+                And(vis_, ge_, le_, full);                                                                             \
+            }                                                                                                          \
+            And(vis_, vis_, mActive, full);                                                                            \
+            Select(sv_, sv_, maskValueReg, vis_);                                                                      \
+        } else {                                                                                                       \
+            Select(sv_, sv_, maskValueReg, mActive);                                                                   \
+        }                                                                                                              \
+        StoreAlign(sRow_, sv_, mSub);                                                                                  \
+        Max(ACC, ACC, sv_, full);                                                                                      \
+    } while (0)
+    for (uint32_t kb = 0U; kb < 128U; kb += 8U) {
+        MX_P1_STEP(0U, t0);
+        MX_P1_STEP(1U, t1);
+        MX_P1_STEP(2U, t2);
+        MX_P1_STEP(3U, t3);
+        MX_P1_STEP(4U, t4);
+        MX_P1_STEP(5U, t5);
+        MX_P1_STEP(6U, t6);
+        MX_P1_STEP(7U, t7);
     }
-    for (uint32_t r = 0U; r < activeRows; ++r) {
-        __ubuf__ float* sRow = sStage + r * kKvTile;
-        RegTensor<float> s0;
-        RegTensor<float> s1;
-        LoadAlign(s0, sRow);
-        LoadAlign(s1, sRow + 64U);
-        Muls(s0, s0, scale, full);
-        Muls(s1, s1, scale, full);
-        if constexpr (kSoftcap) {
-            RegTensor<float> e;
-            RegTensor<float> den;
-            Mins(s0, s0, 17.6f, full);
-            Mins(s1, s1, 17.6f, full);
-            Exp(e, s0, full);
-            Adds(den, e, 1.0f, full);
-            Adds(e, e, -1.0f, full);
-            Muls(e, e, softcap, full);
-            Div(s0, e, den, full);
-            Exp(e, s1, full);
-            Adds(den, e, 1.0f, full);
-            Adds(e, e, -1.0f, full);
-            Muls(e, e, softcap, full);
-            Div(s1, e, den, full);
-        }
-        if constexpr (kMaskMode != 0U) {
-            // Only active rows (token < qLen) reach this loop, so the row is
-            // always valid and no invalid-row term is needed.
-            const int32_t absRow = fusedRows ? fusedTok : (static_cast<int32_t>(absRowBase) + static_cast<int32_t>(r));
-            MaskReg vis0;
-            MaskReg vis1;
-            if constexpr (kMaskMode == 1U) {
-                const int32_t p = absRow + centerBase - colStartI;
-                Compares<int32_t, AscendC::CMPMODE::LE>(vis0, colIdx0, p, full);
-                Compares<int32_t, AscendC::CMPMODE::LE>(vis1, colIdx1, p, full);
-            } else {
-                const int32_t center = absRow + centerBase;
-                const int32_t rawLo = center - loLimit;
-                const int32_t rawHi = center + hiLimit;
-                const int32_t absLo = rawLo > 0 ? rawLo : 0;
-                const int32_t absHi = rawHi < kvLast ? rawHi : kvLast;
-                const int32_t tLo = absLo - colStartI;
-                const int32_t tHi = absHi - colStartI;
-                MaskReg ge;
-                MaskReg le;
-                Compares<int32_t, AscendC::CMPMODE::GE>(ge, colIdx0, tLo, full);
-                Compares<int32_t, AscendC::CMPMODE::LE>(le, colIdx0, tHi, full);
-                And(vis0, ge, le, full);
-                Compares<int32_t, AscendC::CMPMODE::GE>(ge, colIdx1, tLo, full);
-                Compares<int32_t, AscendC::CMPMODE::LE>(le, colIdx1, tHi, full);
-                And(vis1, ge, le, full);
-            }
-            Select(s0, s0, maskValueReg, vis0);
-            Select(s1, s1, maskValueReg, vis1);
-            if (fusedRows) {
-                ++fusedTok;
-                if (fusedTok >= static_cast<int32_t>(rowsPerHead)) {
-                    fusedTok = 0;
-                }
-            }
-        }
-        StoreAlign(sRow, s0, full);
-        StoreAlign(sRow + 64U, s1, full);
-
-        RegTensor<float> maxTmp;
-        RegTensor<float> maxRed;
-        Max(maxTmp, s0, s1, full);
-        Reduce<ReduceType::MAX, float, float, MaskMergeMode::ZEROING>(maxRed, maxTmp, full);
-        StoreUnAlign<float, PostLiteral::POST_MODE_UPDATE>(newMaxPtr, maxRed, maxUreg, 1U);
-    }
-    StoreUnAlignPost<float, PostLiteral::POST_MODE_UPDATE>(newMaxPtr, maxUreg, 0U);
+#undef MX_P1_STEP
+    Max(t0, t0, t1, full);
+    Max(t2, t2, t3, full);
+    Max(t4, t4, t5, full);
+    Max(t6, t6, t7, full);
+    Max(t0, t0, t2, full);
+    Max(t4, t4, t6, full);
+    RegTensor<float> tileMax;
+    Max(tileMax, t0, t4, full);
     LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
 
-    // One vector update of the running max and alpha for all active rows.
     RegTensor<float> oldMax;
-    RegTensor<float> tileMax;
     RegTensor<float> newMaxReg;
     RegTensor<float> alphaReg;
     LoadAlign(oldMax, rowMax);
-    LoadAlign(tileMax, newMaxStart);
     Max(newMaxReg, oldMax, tileMax, mActive);
     ExpSub(alphaReg, oldMax, newMaxReg, mActive);
     StoreAlign(rowMax, newMaxReg, mActive);
     StoreAlign(alphaUb, alphaReg, mActive);
     LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
 
-    // ── Pass 2: p = exp(s - m_new), row sum, and fused group amax ──────────
-    __ubuf__ float* newSumStart = newSum;
-    __ubuf__ float* newSumPtr = newSum;
-    UnalignRegForStore sumUreg;
-    const uint32_t fractals = subRows / 16U;
-    const uint32_t activeFractals = (activeRows + 15U) / 16U;
-    for (uint32_t f = 0U; f < activeFractals && f < fractals; ++f) {
-        const uint32_t rowStart = f * 16U;
-        const uint32_t remain = activeRows - rowStart;
-        const uint32_t rowsHere = remain > 16U ? 16U : remain;
-        __ubuf__ float* amax0Ptr = quantAbsAll + f * 64U;
-        __ubuf__ float* amax1Ptr = amax0Ptr + 32U;
-        UnalignRegForStore uregA;
-        UnalignRegForStore uregB;
-        for (uint32_t rr = 0U; rr < rowsHere; ++rr) {
-            const uint32_t r = rowStart + rr;
-            __ubuf__ float* sRow = sStage + r * kKvTile;
-            RegTensor<float> maxBrc;
-            RegTensor<float> p0;
-            RegTensor<float> p1;
-            LoadAlign<float, LoadDist::DIST_BRC_B32>(maxBrc, rowMax + r);
-            LoadAlign(p0, sRow);
-            LoadAlign(p1, sRow + 64U);
-            ExpSub(p0, p0, maxBrc, full);
-            ExpSub(p1, p1, maxBrc, full);
-            StoreAlign(sRow, p0, full);
-            StoreAlign(sRow + 64U, p1, full);
-
-            RegTensor<float> sumVec;
-            RegTensor<float> sumRed;
-            Add(sumVec, p0, p1, full);
-            Reduce<ReduceType::SUM, float, float, MaskMergeMode::ZEROING>(sumRed, sumVec, full);
-            StoreUnAlign<float, PostLiteral::POST_MODE_UPDATE>(newSumPtr, sumRed, sumUreg, 1U);
-
-            // p is non-negative, so max(p) is max(|p|).
-            RegTensor<float> a0;
-            RegTensor<float> a1;
-            RegTensor<float> a2;
-            RegTensor<float> a3;
-            Reduce<ReduceType::MAX, float, float, MaskMergeMode::ZEROING>(a0, p0, low32);
-            Reduce<ReduceType::MAX, float, float, MaskMergeMode::ZEROING>(a1, p0, high32);
-            Reduce<ReduceType::MAX, float, float, MaskMergeMode::ZEROING>(a2, p1, low32);
-            Reduce<ReduceType::MAX, float, float, MaskMergeMode::ZEROING>(a3, p1, high32);
-            StoreUnAlign<float, PostLiteral::POST_MODE_UPDATE>(amax0Ptr, a0, uregA, 1U);
-            StoreUnAlign<float, PostLiteral::POST_MODE_UPDATE>(amax0Ptr, a1, uregA, 1U);
-            StoreUnAlign<float, PostLiteral::POST_MODE_UPDATE>(amax1Ptr, a2, uregB, 1U);
-            StoreUnAlign<float, PostLiteral::POST_MODE_UPDATE>(amax1Ptr, a3, uregB, 1U);
+    // ── Pass 2: p = exp(s - m_new), lane-wise row sum and group amax ───────
+    RegTensor<float> sum0, sum1, sum2, sum3, sum4, sum5, sum6, sum7;
+    Duplicate(sum0, 0.0f, full);
+    Duplicate(sum1, 0.0f, full);
+    Duplicate(sum2, 0.0f, full);
+    Duplicate(sum3, 0.0f, full);
+    Duplicate(sum4, 0.0f, full);
+    Duplicate(sum5, 0.0f, full);
+    Duplicate(sum6, 0.0f, full);
+    Duplicate(sum7, 0.0f, full);
+#define MX_P2_STEP(KOFF, SUMACC, GACC)                                                                                 \
+    do {                                                                                                               \
+        const uint32_t k_ = g * 32U + kb + (KOFF);                                                                     \
+        __ubuf__ float* sRow_ = sStage + k_ * subRows;                                                                 \
+        RegTensor<float> sv_;                                                                                          \
+        RegTensor<float> pv_;                                                                                          \
+        LoadAlign(sv_, sRow_);                                                                                         \
+        ExpSub(pv_, sv_, newMaxReg, full);                                                                             \
+        StoreAlign(sRow_, pv_, mSub);                                                                                  \
+        Add(SUMACC, SUMACC, pv_, full);                                                                                \
+        Max(GACC, GACC, pv_, full);                                                                                    \
+    } while (0)
+    for (uint32_t g = 0U; g < 4U; ++g) {
+        RegTensor<float> gm0, gm1, gm2, gm3, gm4, gm5, gm6, gm7;
+        Duplicate(gm0, 0.0f, full);
+        Duplicate(gm1, 0.0f, full);
+        Duplicate(gm2, 0.0f, full);
+        Duplicate(gm3, 0.0f, full);
+        Duplicate(gm4, 0.0f, full);
+        Duplicate(gm5, 0.0f, full);
+        Duplicate(gm6, 0.0f, full);
+        Duplicate(gm7, 0.0f, full);
+        for (uint32_t kb = 0U; kb < 32U; kb += 8U) {
+            MX_P2_STEP(0U, sum0, gm0);
+            MX_P2_STEP(1U, sum1, gm1);
+            MX_P2_STEP(2U, sum2, gm2);
+            MX_P2_STEP(3U, sum3, gm3);
+            MX_P2_STEP(4U, sum4, gm4);
+            MX_P2_STEP(5U, sum5, gm5);
+            MX_P2_STEP(6U, sum6, gm6);
+            MX_P2_STEP(7U, sum7, gm7);
         }
-        StoreUnAlignPost<float, PostLiteral::POST_MODE_UPDATE>(amax0Ptr, uregA, 0U);
-        StoreUnAlignPost<float, PostLiteral::POST_MODE_UPDATE>(amax1Ptr, uregB, 0U);
+        Max(gm0, gm0, gm1, full);
+        Max(gm2, gm2, gm3, full);
+        Max(gm4, gm4, gm5, full);
+        Max(gm6, gm6, gm7, full);
+        Max(gm0, gm0, gm2, full);
+        Max(gm4, gm4, gm6, full);
+        Max(gm0, gm0, gm4, full);
+        StoreAlign(groupAmax + g * 64U, gm0, full);
     }
-    StoreUnAlignPost<float, PostLiteral::POST_MODE_UPDATE>(newSumPtr, sumUreg, 0U);
+#undef MX_P2_STEP
+    Add(sum0, sum0, sum1, full);
+    Add(sum2, sum2, sum3, full);
+    Add(sum4, sum4, sum5, full);
+    Add(sum6, sum6, sum7, full);
+    Add(sum0, sum0, sum2, full);
+    Add(sum4, sum4, sum6, full);
+    RegTensor<float> sumVec;
+    Add(sumVec, sum0, sum4, full);
     LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
 
-    // l = l * alpha + tileSum for all active rows in one vector update.
     RegTensor<float> oldSum;
-    RegTensor<float> tileSum;
     RegTensor<float> alphaLoad;
     RegTensor<float> newSumReg;
     LoadAlign(oldSum, rowSum);
-    LoadAlign(tileSum, newSumStart);
     LoadAlign(alphaLoad, alphaUb);
     Mul(newSumReg, oldSum, alphaLoad, mActive);
-    Add(newSumReg, newSumReg, tileSum, mActive);
+    Add(newSumReg, newSumReg, sumVec, mActive);
     StoreAlign(rowSum, newSumReg, mActive);
 }
 
-// Dynamic per-32 E8M0 quantization of the sub-core's rows.
+// Transposed dynamic per-32 E8M0 quantization of p = exp(s - m_new).
 //
-// p is the FP32 softmax output in sStage ([subRows][128]); its per-group amax
-// has already been collected by MxSoftmaxVf into quantAbsAll. The quantizer
-// walks one 16-row fractal at a time:
-//   B. vector-compute the E8M0 exponent with GroupExponent's strict
-//      mantissa > 0x600000 rule, clamp [-127, 127], force 0 for amax <= 0, and
-//      emit the scale bytes plus the exact 2^-e reciprocals;
-//   C. multiply, RNE-cast to E4M3FN and pack 64 columns per 64-byte store.
-// A padded group has p == 0, so its exponent is 0 (scale byte E8M0_ONE), which
-// is exactly what the CPU golden emits for an all-zero group.
+// Each group g owns 32 kv positions for all subRows rows. The group amax is
+// already in scratch from MxSoftmaxVf; Phase B computes the scale byte and
+// reciprocal per lane (row) exactly like the row-major quantizer, writing the
+// raw scale bytes to tempScale[g][row] (packed 4 bytes per 32-bit lane). Phase
+// C multiplies the four kv rows of each 4-column slice, RNE-casts to E4M3FN
+// into byte lanes ZERO..THREE, ORs them into one 256 B register and scatters
+// via vsstb into tempP. A byte Gather then turns tempP into the L1P zN block
+// layout p_[g][row][32] while a second Gather places the scale bytes in zZ.
 __simd_vf__ inline void MxQuantizeVf(__ubuf__ float* sStage, __ubuf__ uint8_t* p, __ubuf__ uint8_t* pScale,
-                                     __ubuf__ float* scratch, __ubuf__ float* quantMul, uint32_t subRows,
-                                     uint32_t activeRows)
+                                     __ubuf__ uint8_t* scratch, uint32_t subRows)
 {
     using namespace AscendC::MicroAPI;
-    constexpr int32_t kKvTile = 128;
-    constexpr static CastTrait castTraitFp32ToFp8 = {
+    constexpr static CastTrait castTraitZero = {
         RegLayout::ZERO,
+        SatMode::SAT,
+        MaskMergeMode::ZEROING,
+        AscendC::RoundMode::CAST_RINT,
+    };
+    constexpr static CastTrait castTraitOne = {
+        RegLayout::ONE,
+        SatMode::SAT,
+        MaskMergeMode::ZEROING,
+        AscendC::RoundMode::CAST_RINT,
+    };
+    constexpr static CastTrait castTraitTwo = {
+        RegLayout::TWO,
+        SatMode::SAT,
+        MaskMergeMode::ZEROING,
+        AscendC::RoundMode::CAST_RINT,
+    };
+    constexpr static CastTrait castTraitThree = {
+        RegLayout::THREE,
         SatMode::SAT,
         MaskMergeMode::ZEROING,
         AscendC::RoundMode::CAST_RINT,
     };
     MaskReg full = CreateMask<float, MaskPattern::ALL>();
     MaskReg fullB8 = CreateMask<uint8_t, MaskPattern::ALL>();
-    __ubuf__ float* quantAbsAll = scratch + 2U * subRows;
+    __ubuf__ float* groupAmax = reinterpret_cast<__ubuf__ float*>(scratch + kMxScratchGroupAmax);
+    __ubuf__ uint8_t* tempScale = scratch + kMxScratchTempScale;
+    __ubuf__ uint8_t* tempP = scratch + kMxScratchTempP;
 
-    const uint32_t fractals = subRows / 16U;
-    for (uint32_t f = 0U; f < fractals; ++f) {
-        __ubuf__ float* quantAbs = quantAbsAll + f * 64U;
-        // Phase B: 64-lane exponent / scale byte / reciprocal computation.
+    RegTensor<uint32_t> maskFF;
+    RegTensor<uint32_t> maskMant;
+    Duplicate(maskFF, static_cast<uint32_t>(0xFFU), full);
+    Duplicate(maskMant, static_cast<uint32_t>(0x7FFFFFU), full);
+    RegTensor<int32_t> oneI;
+    RegTensor<int32_t> zeroI;
+    RegTensor<int32_t> c127;
+    Duplicate(oneI, static_cast<int32_t>(1), full);
+    Duplicate(zeroI, static_cast<int32_t>(0), full);
+    Duplicate(c127, static_cast<int32_t>(127), full);
+
+    for (uint32_t g = 0U; g < 4U; ++g) {
+        // Phase B: group exponent / scale byte / reciprocal per lane.
         RegTensor<float> amaxReg;
-        LoadAlign(amaxReg, quantAbs);
+        LoadAlign(amaxReg, groupAmax + g * 64U);
         MaskReg posMask;
         Compares<float, AscendC::CMPMODE::GT>(posMask, amaxReg, 0.0f, full);
         RegTensor<uint32_t> expU;
         RegTensor<uint32_t> mantU;
-        RegTensor<uint32_t> maskFF;
-        RegTensor<uint32_t> maskMant;
-        Duplicate(maskFF, static_cast<uint32_t>(0xFFU), full);
-        Duplicate(maskMant, static_cast<uint32_t>(0x7FFFFFU), full);
         ShiftRights(expU, (RegTensor<uint32_t>&)amaxReg, static_cast<int16_t>(23), full);
         And(expU, expU, maskFF, full);
         And(mantU, (RegTensor<uint32_t>&)amaxReg, maskMant, full);
         MaskReg incMask;
         Compares<uint32_t, AscendC::CMPMODE::GT>(incMask, mantU, static_cast<uint32_t>(0x600000U), full);
-
         RegTensor<int32_t> expI;
         Adds(expI, (RegTensor<int32_t>&)expU, -135, full);
-        RegTensor<int32_t> oneI;
-        RegTensor<int32_t> zeroI;
         RegTensor<int32_t> incI;
-        Duplicate(oneI, static_cast<int32_t>(1), full);
-        Duplicate(zeroI, static_cast<int32_t>(0), full);
         Select(incI, oneI, zeroI, incMask);
         Add(expI, expI, incI, full);
         Maxs(expI, expI, -127, full);
@@ -397,58 +485,336 @@ __simd_vf__ inline void MxQuantizeVf(__ubuf__ float* sStage, __ubuf__ uint8_t* p
 
         RegTensor<int32_t> byteI;
         Adds(byteI, expI, 127, full);
-        StoreAlign<uint8_t, StoreDist::DIST_PACK4_B32>(pScale + f * 64U, (RegTensor<uint8_t>&)byteI, fullB8);
+        StoreAlign<uint8_t, StoreDist::DIST_PACK4_B32>(tempScale + g * 64U, (RegTensor<uint8_t>&)byteI, fullB8);
 
-        RegTensor<int32_t> c127;
         RegTensor<int32_t> recipI;
         RegTensor<uint32_t> recipU;
-        Duplicate(c127, static_cast<int32_t>(127), full);
         Sub(recipI, c127, expI, full);
         ShiftLefts(recipU, (RegTensor<uint32_t>&)recipI, static_cast<int16_t>(23), full);
-        // Expand the 64 zZ-ordered reciprocals (2 per row for the two halves)
-        // by x4 so E2B_B32 can broadcast each group reciprocal to 32 lanes.
-        // Two Interleave levels turn r[i] -> r[i]x4 and split the 256 floats
-        // into half0 rows 0..7 / 8..15 and half1 rows 0..7 / 8..15.
-        RegTensor<float> recLo;
-        RegTensor<float> recHi;
-        RegTensor<float> expA;
-        RegTensor<float> expB;
-        RegTensor<float> expC;
-        RegTensor<float> expD;
-        Interleave(recLo, recHi, (RegTensor<float>&)recipU, (RegTensor<float>&)recipU);
-        Interleave(expA, expB, recLo, recLo);
-        Interleave(expC, expD, recHi, recHi);
-        StoreAlign(quantMul, expA, full);
-        StoreAlign(quantMul + 64U, expB, full);
-        StoreAlign(quantMul + 128U, expC, full);
-        StoreAlign(quantMul + 192U, expD, full);
+        RegTensor<float>& recipVec = (RegTensor<float>&)recipU;
+
+        // Phase C: scale each 4-column slice, cast into the four byte lanes,
+        // and vsstb the 8-row blocks into tempP with a 256 B block stride.
+        // Four independent loads/muls/casts expose the full pipeline depth.
+        for (uint32_t j = 0U; j < 8U; ++j) {
+            const uint32_t base = (g * 32U + j * 4U) * subRows;
+            RegTensor<float> x0, x1, x2, x3;
+            RegTensor<float> sc0, sc1, sc2, sc3;
+            RegTensor<float8_e4m3_t> q0, q1, q2, q3, qPack;
+            LoadAlign(x0, sStage + base);
+            LoadAlign(x1, sStage + base + subRows);
+            LoadAlign(x2, sStage + base + 2U * subRows);
+            LoadAlign(x3, sStage + base + 3U * subRows);
+            Mul(sc0, x0, recipVec, full);
+            Mul(sc1, x1, recipVec, full);
+            Mul(sc2, x2, recipVec, full);
+            Mul(sc3, x3, recipVec, full);
+            Cast<float8_e4m3_t, float, castTraitZero>(qPack, sc0, full);
+            Cast<float8_e4m3_t, float, castTraitOne>(q1, sc1, full);
+            Cast<float8_e4m3_t, float, castTraitTwo>(q2, sc2, full);
+            Cast<float8_e4m3_t, float, castTraitThree>(q3, sc3, full);
+            Or((RegTensor<uint8_t>&)qPack, (RegTensor<uint8_t>&)qPack, (RegTensor<uint8_t>&)q1, fullB8);
+            Or((RegTensor<uint8_t>&)qPack, (RegTensor<uint8_t>&)qPack, (RegTensor<uint8_t>&)q2, fullB8);
+            Or((RegTensor<uint8_t>&)qPack, (RegTensor<uint8_t>&)qPack, (RegTensor<uint8_t>&)q3, fullB8);
+            StoreAlign<uint8_t, DataCopyMode::DATA_BLOCK_COPY>(tempP + j * 32U, (RegTensor<uint8_t>&)qPack, 8U, fullB8);
+        }
         LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
 
-        // Phase C: multiply by the group reciprocals and pack to E4M3FN bytes.
-        const uint32_t rowStart = f * 16U;
-        uint32_t rowsHere = 0U;
-        if (activeRows > rowStart) {
-            const uint32_t remain = activeRows - rowStart;
-            rowsHere = remain > 16U ? 16U : remain;
-        }
-        for (uint32_t rr = 0U; rr < rowsHere; ++rr) {
-            const uint32_t row = rowStart + rr;
-            for (uint32_t h = 0U; h < 2U; ++h) {
-                __ubuf__ float* rowS = sStage + row * kKvTile + h * 64U;
-                RegTensor<float> pReg;
-                RegTensor<float> recipVec;
-                RegTensor<float> scaled;
-                RegTensor<float8_e4m3_t> qReg;
-                LoadAlign(pReg, rowS);
-                LoadAlign<float, LoadDist::DIST_E2B_B32>(recipVec, quantMul + h * 128U + rr * 8U);
-                Mul(scaled, pReg, recipVec, full);
-                Cast<float8_e4m3_t, float, castTraitFp32ToFp8>(qReg, scaled, full);
-                StoreAlign<uint8_t, StoreDist::DIST_PACK4_B32>(p + row * kKvTile + h * 64U, (RegTensor<uint8_t>&)qReg,
-                                                               fullB8);
-            }
+        const uint32_t blocks = subRows / 8U;
+        RegTensor<uint8_t> pIndex;
+        LoadAlign(pIndex, scratch + kMxScratchPGather);
+        for (uint32_t b = 0U; b < blocks; ++b) {
+            RegTensor<uint8_t> src;
+            RegTensor<uint8_t> out;
+            LoadAlign(src, tempP + b * 256U);
+            Gather(out, src, pIndex);
+            StoreAlign<uint8_t>(p + g * subRows * 32U + b * 256U, out, fullB8);
         }
         LocalMemBar<MemType::VEC_LOAD, MemType::VEC_STORE>();
     }
+
+    LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
+    RegTensor<uint8_t> scaleIndex;
+    RegTensor<uint8_t> scaleSrc;
+    RegTensor<uint8_t> scaleOut;
+    LoadAlign(scaleSrc, tempScale);
+    LoadAlign(scaleIndex, scratch + kMxScratchScaleGather);
+    Gather(scaleOut, scaleSrc, scaleIndex);
+    uint32_t scaleBytes = subRows * 4U;
+    MaskReg mScale = UpdateMask<uint8_t>(scaleBytes);
+    StoreAlign<uint8_t>(pScale, scaleOut, mScale);
+}
+
+// Fused full-tile softmax + dynamic per-32 E8M0 quantization.
+//
+// Preconditions: no softcap, every column of the tile is visible, and all
+// subRows lanes are active. Under those conditions softmax does not need to
+// rewrite S: Pass 1 reduces each group's raw max (scale is applied once to the
+// group maxima), the per-group p maxima / scales / reciprocals follow from
+// exp(groupMax*scale - newMax), and Pass 2 computes p = exp(s*scale - newMax)
+// directly into the FP8 E4M3FN zN staging while accumulating the row sum.
+// This removes the S store/reload round trip and the separate quantize pass.
+template <uint32_t kSubRows>
+__simd_vf__ inline void MxSoftmaxQuantFusedFullVf(__ubuf__ float* sStage, __ubuf__ float* rowMax,
+                                                  __ubuf__ float* rowSum, __ubuf__ float* alphaUb, __ubuf__ uint8_t* p,
+                                                  __ubuf__ uint8_t* pScale, __ubuf__ uint8_t* scratch, float scale)
+{
+    using namespace AscendC::MicroAPI;
+    constexpr static CastTrait castTraitZero = {
+        RegLayout::ZERO,
+        SatMode::SAT,
+        MaskMergeMode::ZEROING,
+        AscendC::RoundMode::CAST_RINT,
+    };
+    constexpr static CastTrait castTraitOne = {
+        RegLayout::ONE,
+        SatMode::SAT,
+        MaskMergeMode::ZEROING,
+        AscendC::RoundMode::CAST_RINT,
+    };
+    constexpr static CastTrait castTraitTwo = {
+        RegLayout::TWO,
+        SatMode::SAT,
+        MaskMergeMode::ZEROING,
+        AscendC::RoundMode::CAST_RINT,
+    };
+    constexpr static CastTrait castTraitThree = {
+        RegLayout::THREE,
+        SatMode::SAT,
+        MaskMergeMode::ZEROING,
+        AscendC::RoundMode::CAST_RINT,
+    };
+    MaskReg full = CreateMask<float, MaskPattern::ALL>();
+    MaskReg fullB8 = CreateMask<uint8_t, MaskPattern::ALL>();
+    uint32_t rowCnt = kSubRows;
+    MaskReg mSub = UpdateMask<float>(rowCnt);
+    __ubuf__ float* groupAmax = reinterpret_cast<__ubuf__ float*>(scratch + kMxScratchGroupAmax);
+    __ubuf__ uint8_t* tempScale = scratch + kMxScratchTempScale;
+    __ubuf__ uint8_t* tempPBase = scratch + kMxScratchTempP;
+
+    constexpr float kNegInf = -std::numeric_limits<float>::max();
+    RegTensor<float> tileMax;
+    Duplicate(tileMax, kNegInf, full);
+#define MX_FUSED_GM_STEP(KOFF, ACC)                                                                                    \
+    do {                                                                                                               \
+        const uint32_t k_ = g * 32U + kb + (KOFF);                                                                     \
+        RegTensor<float> sv_;                                                                                          \
+        LoadAlign(sv_, sStage + k_ * kSubRows);                                                                        \
+        Max(ACC, ACC, sv_, full);                                                                                      \
+    } while (0)
+    for (uint32_t g = 0U; g < 4U; ++g) {
+        RegTensor<float> t0, t1, t2, t3, t4, t5, t6, t7;
+        Duplicate(t0, kNegInf, full);
+        Duplicate(t1, kNegInf, full);
+        Duplicate(t2, kNegInf, full);
+        Duplicate(t3, kNegInf, full);
+        Duplicate(t4, kNegInf, full);
+        Duplicate(t5, kNegInf, full);
+        Duplicate(t6, kNegInf, full);
+        Duplicate(t7, kNegInf, full);
+        for (uint32_t kb = 0U; kb < 32U; kb += 8U) {
+            const uint32_t k0 = (g * 32U + kb) * kSubRows;
+            RegTensor<float> v0, v1, v2, v3, v4, v5, v6, v7;
+            LoadAlign(v0, sStage + k0);
+            LoadAlign(v1, sStage + k0 + kSubRows);
+            LoadAlign(v2, sStage + k0 + 2U * kSubRows);
+            LoadAlign(v3, sStage + k0 + 3U * kSubRows);
+            LoadAlign(v4, sStage + k0 + 4U * kSubRows);
+            LoadAlign(v5, sStage + k0 + 5U * kSubRows);
+            LoadAlign(v6, sStage + k0 + 6U * kSubRows);
+            LoadAlign(v7, sStage + k0 + 7U * kSubRows);
+            Max(t0, t0, v0, full);
+            Max(t1, t1, v1, full);
+            Max(t2, t2, v2, full);
+            Max(t3, t3, v3, full);
+            Max(t4, t4, v4, full);
+            Max(t5, t5, v5, full);
+            Max(t6, t6, v6, full);
+            Max(t7, t7, v7, full);
+        }
+        Max(t0, t0, t1, full);
+        Max(t2, t2, t3, full);
+        Max(t4, t4, t5, full);
+        Max(t6, t6, t7, full);
+        Max(t0, t0, t2, full);
+        Max(t4, t4, t6, full);
+        Max(t0, t0, t4, full);
+        Muls(t0, t0, scale, full);
+        StoreAlign(groupAmax + g * 64U, t0, full);
+        Max(tileMax, tileMax, t0, full);
+    }
+#undef MX_FUSED_GM_STEP
+    LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
+
+    RegTensor<float> oldMax;
+    RegTensor<float> newMaxReg;
+    RegTensor<float> alphaReg;
+    LoadAlign(oldMax, rowMax);
+    Max(newMaxReg, oldMax, tileMax, mSub);
+    ExpSub(alphaReg, oldMax, newMaxReg, mSub);
+    StoreAlign(rowMax, newMaxReg, mSub);
+    StoreAlign(alphaUb, alphaReg, mSub);
+
+    RegTensor<float> sum0, sum1, sum2, sum3, sum4, sum5, sum6, sum7;
+    Duplicate(sum0, 0.0f, full);
+    Duplicate(sum1, 0.0f, full);
+    Duplicate(sum2, 0.0f, full);
+    Duplicate(sum3, 0.0f, full);
+    Duplicate(sum4, 0.0f, full);
+    Duplicate(sum5, 0.0f, full);
+    Duplicate(sum6, 0.0f, full);
+    Duplicate(sum7, 0.0f, full);
+    for (uint32_t g = 0U; g < 4U; ++g) {
+        RegTensor<float> recipVec;
+        {
+            RegTensor<float> amaxReg;
+            LoadAlign(amaxReg, groupAmax + g * 64U);
+            RegTensor<float> amaxP;
+            ExpSub(amaxP, amaxReg, newMaxReg, full);
+            RegTensor<uint32_t> maskFF;
+            RegTensor<uint32_t> maskMant;
+            Duplicate(maskFF, static_cast<uint32_t>(0xFFU), full);
+            Duplicate(maskMant, static_cast<uint32_t>(0x7FFFFFU), full);
+            RegTensor<int32_t> oneI;
+            RegTensor<int32_t> zeroI;
+            RegTensor<int32_t> c127;
+            Duplicate(oneI, static_cast<int32_t>(1), full);
+            Duplicate(zeroI, static_cast<int32_t>(0), full);
+            Duplicate(c127, static_cast<int32_t>(127), full);
+            MaskReg posMask;
+            Compares<float, AscendC::CMPMODE::GT>(posMask, amaxP, 0.0f, full);
+            RegTensor<uint32_t> expU;
+            RegTensor<uint32_t> mantU;
+            ShiftRights(expU, (RegTensor<uint32_t>&)amaxP, static_cast<int16_t>(23), full);
+            And(expU, expU, maskFF, full);
+            And(mantU, (RegTensor<uint32_t>&)amaxP, maskMant, full);
+            MaskReg incMask;
+            Compares<uint32_t, AscendC::CMPMODE::GT>(incMask, mantU, static_cast<uint32_t>(0x600000U), full);
+            RegTensor<int32_t> expI;
+            Adds(expI, (RegTensor<int32_t>&)expU, -135, full);
+            RegTensor<int32_t> incI;
+            Select(incI, oneI, zeroI, incMask);
+            Add(expI, expI, incI, full);
+            Maxs(expI, expI, -127, full);
+            Mins(expI, expI, 127, full);
+            Select(expI, expI, zeroI, posMask);
+            RegTensor<int32_t> byteI;
+            Adds(byteI, expI, 127, full);
+            StoreAlign<uint8_t, StoreDist::DIST_PACK4_B32>(tempScale + g * 64U, (RegTensor<uint8_t>&)byteI, fullB8);
+            RegTensor<int32_t> recipI;
+            RegTensor<uint32_t> recipU;
+            Sub(recipI, c127, expI, full);
+            ShiftLefts(recipU, (RegTensor<uint32_t>&)recipI, static_cast<int16_t>(23), full);
+            recipVec = (RegTensor<float>&)recipU;
+        }
+        __ubuf__ uint8_t* tempP = tempPBase + g * kMxScratchTempPStride;
+        for (uint32_t j = 0U; j < 8U; j += 2U) {
+            const uint32_t base0 = (g * 32U + j * 4U) * kSubRows;
+            const uint32_t base1 = base0 + 4U * kSubRows;
+            RegTensor<float> x0, x1, x2, x3, x4, x5, x6, x7;
+            RegTensor<float8_e4m3_t> q0, q1, q2, q3, qPack0, qPack1;
+            LoadAlign(x0, sStage + base0);
+            LoadAlign(x1, sStage + base0 + kSubRows);
+            LoadAlign(x2, sStage + base0 + 2U * kSubRows);
+            LoadAlign(x3, sStage + base0 + 3U * kSubRows);
+            LoadAlign(x4, sStage + base1);
+            LoadAlign(x5, sStage + base1 + kSubRows);
+            LoadAlign(x6, sStage + base1 + 2U * kSubRows);
+            LoadAlign(x7, sStage + base1 + 3U * kSubRows);
+            Muls(x0, x0, scale, full);
+            Muls(x1, x1, scale, full);
+            Muls(x2, x2, scale, full);
+            Muls(x3, x3, scale, full);
+            Muls(x4, x4, scale, full);
+            Muls(x5, x5, scale, full);
+            Muls(x6, x6, scale, full);
+            Muls(x7, x7, scale, full);
+            ExpSub(x0, x0, newMaxReg, full);
+            ExpSub(x1, x1, newMaxReg, full);
+            ExpSub(x2, x2, newMaxReg, full);
+            ExpSub(x3, x3, newMaxReg, full);
+            ExpSub(x4, x4, newMaxReg, full);
+            ExpSub(x5, x5, newMaxReg, full);
+            ExpSub(x6, x6, newMaxReg, full);
+            ExpSub(x7, x7, newMaxReg, full);
+            Add(sum0, sum0, x0, full);
+            Add(sum1, sum1, x1, full);
+            Add(sum2, sum2, x2, full);
+            Add(sum3, sum3, x3, full);
+            Add(sum4, sum4, x4, full);
+            Add(sum5, sum5, x5, full);
+            Add(sum6, sum6, x6, full);
+            Add(sum7, sum7, x7, full);
+            Mul(x0, x0, recipVec, full);
+            Mul(x1, x1, recipVec, full);
+            Mul(x2, x2, recipVec, full);
+            Mul(x3, x3, recipVec, full);
+            Mul(x4, x4, recipVec, full);
+            Mul(x5, x5, recipVec, full);
+            Mul(x6, x6, recipVec, full);
+            Mul(x7, x7, recipVec, full);
+            Cast<float8_e4m3_t, float, castTraitZero>(qPack0, x0, full);
+            Cast<float8_e4m3_t, float, castTraitOne>(q1, x1, full);
+            Cast<float8_e4m3_t, float, castTraitTwo>(q2, x2, full);
+            Cast<float8_e4m3_t, float, castTraitThree>(q3, x3, full);
+            Or((RegTensor<uint8_t>&)qPack0, (RegTensor<uint8_t>&)qPack0, (RegTensor<uint8_t>&)q1, fullB8);
+            Or((RegTensor<uint8_t>&)qPack0, (RegTensor<uint8_t>&)qPack0, (RegTensor<uint8_t>&)q2, fullB8);
+            Or((RegTensor<uint8_t>&)qPack0, (RegTensor<uint8_t>&)qPack0, (RegTensor<uint8_t>&)q3, fullB8);
+            StoreAlign<uint8_t, DataCopyMode::DATA_BLOCK_COPY>(tempP + j * 32U, (RegTensor<uint8_t>&)qPack0, 8U,
+                                                               fullB8);
+            Cast<float8_e4m3_t, float, castTraitZero>(qPack1, x4, full);
+            Cast<float8_e4m3_t, float, castTraitOne>(q1, x5, full);
+            Cast<float8_e4m3_t, float, castTraitTwo>(q2, x6, full);
+            Cast<float8_e4m3_t, float, castTraitThree>(q3, x7, full);
+            Or((RegTensor<uint8_t>&)qPack1, (RegTensor<uint8_t>&)qPack1, (RegTensor<uint8_t>&)q1, fullB8);
+            Or((RegTensor<uint8_t>&)qPack1, (RegTensor<uint8_t>&)qPack1, (RegTensor<uint8_t>&)q2, fullB8);
+            Or((RegTensor<uint8_t>&)qPack1, (RegTensor<uint8_t>&)qPack1, (RegTensor<uint8_t>&)q3, fullB8);
+            StoreAlign<uint8_t, DataCopyMode::DATA_BLOCK_COPY>(tempP + (j + 1U) * 32U, (RegTensor<uint8_t>&)qPack1, 8U,
+                                                               fullB8);
+        }
+    }
+
+    Add(sum0, sum0, sum1, full);
+    Add(sum2, sum2, sum3, full);
+    Add(sum4, sum4, sum5, full);
+    Add(sum6, sum6, sum7, full);
+    Add(sum0, sum0, sum2, full);
+    Add(sum4, sum4, sum6, full);
+    RegTensor<float> sumVec;
+    Add(sumVec, sum0, sum4, full);
+    LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
+    RegTensor<float> oldSum;
+    RegTensor<float> alphaLoad;
+    RegTensor<float> newSumReg;
+    LoadAlign(oldSum, rowSum);
+    LoadAlign(alphaLoad, alphaUb);
+    Mul(newSumReg, oldSum, alphaLoad, mSub);
+    Add(newSumReg, newSumReg, sumVec, mSub);
+    StoreAlign(rowSum, newSumReg, mSub);
+
+    RegTensor<uint8_t> pIndex;
+    LoadAlign(pIndex, scratch + kMxScratchPGather);
+    const uint32_t blocks = kSubRows / 8U;
+    for (uint32_t g = 0U; g < 4U; ++g) {
+        __ubuf__ uint8_t* tempP = tempPBase + g * kMxScratchTempPStride;
+        for (uint32_t b = 0U; b < blocks; ++b) {
+            RegTensor<uint8_t> src;
+            RegTensor<uint8_t> out;
+            LoadAlign(src, tempP + b * 256U);
+            Gather(out, src, pIndex);
+            StoreAlign<uint8_t>(p + g * kSubRows * 32U + b * 256U, out, fullB8);
+        }
+    }
+
+    RegTensor<uint8_t> scaleIndex;
+    RegTensor<uint8_t> scaleSrc;
+    RegTensor<uint8_t> scaleOut;
+    LoadAlign(scaleSrc, tempScale);
+    LoadAlign(scaleIndex, scratch + kMxScratchScaleGather);
+    Gather(scaleOut, scaleSrc, scaleIndex);
+    uint32_t scaleBytes = kSubRows * 4U;
+    MaskReg mScale = UpdateMask<uint8_t>(scaleBytes);
+    StoreAlign<uint8_t>(pScale, scaleOut, mScale);
 }
 
 // Per-task online state reset.
@@ -725,6 +1091,9 @@ class BlockOnlineSoftmaxMxFwd {
         rowMax_ = resource_.ubBuf.template GetBufferByByte<float>(ubPlan_.rowMax);
         rowSum_ = resource_.ubBuf.template GetBufferByByte<float>(ubPlan_.rowSum);
         alpha_ = resource_.ubBuf.template GetBufferByByte<float>(ubPlan_.alpha);
+        redTmp_ = resource_.ubBuf.template GetBufferByByte<uint8_t>(ubPlan_.redTmp);
+        MxInitPatternsVf(reinterpret_cast<__ubuf__ uint8_t*>(redTmp_.GetPhyAddr()));
+        AscendC::PipeBarrier<PIPE_V>();
     }
 
     // Once per launch, BEFORE the task loop: hand every S UB stage and every O
@@ -762,6 +1131,7 @@ class BlockOnlineSoftmaxMxFwd {
     // 16/32-row block would waste most of the AIV time.
     __aicore__ inline void ResetState(uint32_t qRowStart, uint32_t qLen, uint32_t headFusion, uint32_t maxQSeqlen)
     {
+        pendingO_ = false;
         headFusion_ = headFusion;
         rowsPerHead_ = (headFusion > 1U) ? maxQSeqlen : 0U;
         const uint32_t absRowBase = qRowStart + AscendC::GetSubBlockIdx() * subRows_;
@@ -780,17 +1150,40 @@ class BlockOnlineSoftmaxMxFwd {
     }
 
     // One KV tile.
+    // Stage t's O accumulation is deferred to the next tile iteration so the
+    // AIC PV fixpipe for tile t overlaps the vector work of tile t+1 instead
+    // of stalling the AIV. alpha(t) lives in a double-buffered slot inside the
+    // otherwise unused oOut staging area until it is consumed.
+    __aicore__ inline __ubuf__ float* AlphaStagePtr(uint32_t oStage)
+    {
+        return reinterpret_cast<__ubuf__ float*>(oOut_.GetPhyAddr()) + oStage * subRows_;
+    }
+
+    __aicore__ inline void DrainPendingO()
+    {
+        if (!pendingO_) {
+            return;
+        }
+        const auto oFlag = static_cast<Catlass::Arch::FlagID>(fa950_mx_plan::OFlagId(pendingOStage_));
+        AivWaitCrossCore<PIPE_V>(oFlag);
+        AccumulateO(pendingOStage_, AlphaStagePtr(pendingOStage_));
+        AscendC::PipeBarrier<PIPE_V>();
+        AivSetCrossCore<PIPE_V>(oFlag);
+        pendingO_ = false;
+    }
+
     __aicore__ inline void operator()(const MxSoftmaxTask& task, uint32_t sStage, uint32_t pStage, uint32_t oStage)
     {
         const auto sFlag = static_cast<Catlass::Arch::FlagID>(fa950_mx_plan::SFlagId(sStage));
         const auto pFlag = static_cast<Catlass::Arch::FlagID>(fa950_mx_plan::PFlagId(pStage));
-        const auto oFlag = static_cast<Catlass::Arch::FlagID>(fa950_mx_plan::OFlagId(oStage));
 
         AivWaitCrossCore<PIPE_V>(sFlag);
-
-        Softmax(task, sStage);
-        AscendC::PipeBarrier<PIPE_V>();
+        // The previous tile's P UB -> L1 copy must finish reading p_ before
+        // this tile's vector work (fused softmax writes p_ directly) starts.
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(kPEventId);
+
+        Softmax(task, sStage, AlphaStagePtr(oStage));
+        AscendC::PipeBarrier<PIPE_V>();
         Quantize(sStage);
         AscendC::PipeBarrier<PIPE_V>();
 
@@ -805,10 +1198,9 @@ class BlockOnlineSoftmaxMxFwd {
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(kPEventId);
         AivSetCrossCore<PIPE_MTE3>(pFlag);
 
-        AivWaitCrossCore<PIPE_V>(oFlag);
-        AccumulateO(oStage);
-        AscendC::PipeBarrier<PIPE_V>();
-        AivSetCrossCore<PIPE_V>(oFlag);
+        DrainPendingO();
+        pendingO_ = true;
+        pendingOStage_ = oStage;
     }
 
     // Final normalize, BF16 RNE cast and store into the caller's out / LSE
@@ -959,13 +1351,12 @@ class BlockOnlineSoftmaxMxFwd {
     static constexpr int32_t kStoreEventId = 1;
 
     // scale -> softcap -> mask -> rowmax / alpha / running max -> p -> rowsum.
-    __aicore__ inline void Softmax(const MxSoftmaxTask& task, uint32_t sStage)
+    __aicore__ inline void Softmax(const MxSoftmaxTask& task, uint32_t sStage, __ubuf__ float* alphaPtr)
     {
         __ubuf__ float* sStagePtr = reinterpret_cast<__ubuf__ float*>(sBase_.GetPhyAddr()) + sStage * sStageFloats_;
         __ubuf__ float* rowMaxPtr = reinterpret_cast<__ubuf__ float*>(rowMax_.GetPhyAddr());
         __ubuf__ float* rowSumPtr = reinterpret_cast<__ubuf__ float*>(rowSum_.GetPhyAddr());
-        __ubuf__ float* alphaPtr = reinterpret_cast<__ubuf__ float*>(alpha_.GetPhyAddr());
-        __ubuf__ float* scratchPtr = reinterpret_cast<__ubuf__ float*>(chunk_.GetPhyAddr());
+        __ubuf__ uint8_t* scratchPtr = reinterpret_cast<__ubuf__ uint8_t*>(redTmp_.GetPhyAddr());
         const uint32_t absRowBase = task.qRowStart + AscendC::GetSubBlockIdx() * subRows_;
         const int32_t qLen = static_cast<int32_t>(task.qLen);
         const int32_t kvLen = static_cast<int32_t>(task.kvLen);
@@ -1022,6 +1413,24 @@ class BlockOnlineSoftmaxMxFwd {
             }
         }
 
+        fusedDone_ = false;
+        if (maskMode == 0U && activeRows_ == subRows_ && softcapValue_ <= 0.0f && scaleValue_ > 0.0f) {
+            if (subRows_ == 64U) {
+                MxSoftmaxQuantFusedFullVf<64U>(
+                    sStagePtr, rowMaxPtr, rowSumPtr, alphaPtr, reinterpret_cast<__ubuf__ uint8_t*>(p_.GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ uint8_t*>(pScale_.GetPhyAddr()), scratchPtr, scaleValue_);
+            } else if (subRows_ == 32U) {
+                MxSoftmaxQuantFusedFullVf<32U>(
+                    sStagePtr, rowMaxPtr, rowSumPtr, alphaPtr, reinterpret_cast<__ubuf__ uint8_t*>(p_.GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ uint8_t*>(pScale_.GetPhyAddr()), scratchPtr, scaleValue_);
+            } else {
+                MxSoftmaxQuantFusedFullVf<16U>(
+                    sStagePtr, rowMaxPtr, rowSumPtr, alphaPtr, reinterpret_cast<__ubuf__ uint8_t*>(p_.GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ uint8_t*>(pScale_.GetPhyAddr()), scratchPtr, scaleValue_);
+            }
+            fusedDone_ = true;
+            return;
+        }
         if (softcapValue_ > 0.0f) {
             switch (maskMode) {
             case 0U:
@@ -1064,11 +1473,13 @@ class BlockOnlineSoftmaxMxFwd {
     // Dynamic per-32 E8M0 quantization of the sub-core's rows.
     __aicore__ inline void Quantize(uint32_t sStage)
     {
+        if (fusedDone_) {
+            return;
+        }
         __ubuf__ float* sStagePtr = reinterpret_cast<__ubuf__ float*>(sBase_.GetPhyAddr()) + sStage * sStageFloats_;
         MxQuantizeVf(sStagePtr, reinterpret_cast<__ubuf__ uint8_t*>(p_.GetPhyAddr()),
                      reinterpret_cast<__ubuf__ uint8_t*>(pScale_.GetPhyAddr()),
-                     reinterpret_cast<__ubuf__ float*>(chunk_.GetPhyAddr()),
-                     reinterpret_cast<__ubuf__ float*>(quantMul_.GetPhyAddr()), subRows_, activeRows_);
+                     reinterpret_cast<__ubuf__ uint8_t*>(redTmp_.GetPhyAddr()), subRows_);
     }
 
     // UB -> L1P, no GM transit.
@@ -1084,21 +1495,18 @@ class BlockOnlineSoftmaxMxFwd {
     __aicore__ inline void WriteL1P(uint32_t pStage)
     {
         const uint32_t subBlockIdx = AscendC::GetSubBlockIdx();
-        const uint32_t fractalsPerSubCore = subRows_ / 16U;
         const uint32_t colBlocks = kvTile_ / 32U;
         const uint32_t znColBlockStride = fa950_mx_plan::RoundUpTo(qRows_, 16U) * 32U;
 
+        // p_ is already staged as [g][subRows][32] zN column blocks: one
+        // DataCopy covers all kvGroups with a per-block destination stride.
         auto pDataBytes = L1PDataBytes(resource_, l1Plan_, pStage);
         AscendC::DataCopyParams dataParams;
-        dataParams.blockCount = static_cast<uint16_t>(subRows_);
-        dataParams.blockLen = 1U;
-        dataParams.srcStride = kvTile_ / 32U - 1U;
-        dataParams.dstStride = 0U;
-        for (uint32_t g = 0U; g < colBlocks; ++g) {
-            const uint32_t srcOffset = 32U * g;
-            const uint32_t dstOffset = g * znColBlockStride + subBlockIdx * fractalsPerSubCore * 512U;
-            AscendC::DataCopy(pDataBytes[dstOffset], p_[srcOffset], dataParams);
-        }
+        dataParams.blockCount = static_cast<uint16_t>(colBlocks);
+        dataParams.blockLen = static_cast<uint16_t>(subRows_);
+        dataParams.srcStride = 0U;
+        dataParams.dstStride = static_cast<uint16_t>(znColBlockStride / 32U - subRows_);
+        AscendC::DataCopy(pDataBytes[subBlockIdx * subRows_ * 32U], p_, dataParams);
 
         auto pScaleBytes = L1PScaleBytes(resource_, l1Plan_, pStage);
         AscendC::DataCopyParams scaleParams;
@@ -1111,11 +1519,10 @@ class BlockOnlineSoftmaxMxFwd {
     }
 
     // O_acc = O_acc * alpha + O_tmp, row by row.
-    __aicore__ inline void AccumulateO(uint32_t oStage)
+    __aicore__ inline void AccumulateO(uint32_t oStage, __ubuf__ float* alphaPtr)
     {
         __ubuf__ float* oTmpPtr = reinterpret_cast<__ubuf__ float*>(oTmpBase_.GetPhyAddr()) + oStage * oTmpStageFloats_;
-        MxAccumulateOVf(reinterpret_cast<__ubuf__ float*>(oAcc_.GetPhyAddr()), oTmpPtr,
-                        reinterpret_cast<__ubuf__ float*>(alpha_.GetPhyAddr()), activeRows_, dvPad_);
+        MxAccumulateOVf(reinterpret_cast<__ubuf__ float*>(oAcc_.GetPhyAddr()), oTmpPtr, alphaPtr, activeRows_, dvPad_);
     }
 
     Catlass::Arch::Resource<ArchTag>& resource_;
@@ -1150,6 +1557,10 @@ class BlockOnlineSoftmaxMxFwd {
     AscendC::LocalTensor<float> rowMax_;
     AscendC::LocalTensor<float> rowSum_;
     AscendC::LocalTensor<float> alpha_;
+    AscendC::LocalTensor<uint8_t> redTmp_;
+    bool fusedDone_ = false;
+    bool pendingO_{false};
+    uint32_t pendingOStage_{0U};
 };
 
 } // namespace FaMxBlock
