@@ -273,12 +273,20 @@ mx_fwd_host_impl(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, 
         TORCH_CHECK(cuK.dim() == 1, "cu_seqlens_k must be rank 1");
         TORCH_CHECK(!paged, "If cu_seqlens_k is passed in, paged table is not supported");
     }
-    TORCH_CHECK(seqused_k_.has_value() || isVarlenK, "950 backend (v4) requires seqused_k when cu_seqlens_k is absent");
-    const at::Tensor seqlensK = seqused_k_.has_value() ? seqused_k_.value() : cu_seqlens_k_.value();
-    TORCH_CHECK(seqlensK.is_contiguous(), "seqlens_k must be contiguous");
-    TORCH_CHECK(seqlensK.device() == q.device(), "KV lengths must be on the query NPU device");
-    TORCH_CHECK(seqlensK.scalar_type() == at::kInt, "seqused_k must have dtype int32");
-    TORCH_CHECK(seqlensK.dim() == 1, "seqused_k must be rank 1");
+    // Dense (non-paged, non-TND) calls may omit seqused_k: every batch uses
+    // the allocated KV extent, so the host needs neither a synthetic tensor
+    // nor a device readback.
+    const bool denseNoSeqK = !isTnd && !paged && !isVarlenK && !seqused_k_.has_value();
+    TORCH_CHECK(seqused_k_.has_value() || isVarlenK || denseNoSeqK,
+                "950 backend (v4) requires seqused_k when cu_seqlens_k is absent");
+    at::Tensor seqlensK;
+    if (!denseNoSeqK) {
+        seqlensK = seqused_k_.has_value() ? seqused_k_.value() : cu_seqlens_k_.value();
+        TORCH_CHECK(seqlensK.is_contiguous(), "seqlens_k must be contiguous");
+        TORCH_CHECK(seqlensK.device() == q.device(), "KV lengths must be on the query NPU device");
+        TORCH_CHECK(seqlensK.scalar_type() == at::kInt, "seqused_k must have dtype int32");
+        TORCH_CHECK(seqlensK.dim() == 1, "seqused_k must be rank 1");
+    }
     if (seqused_q_.has_value()) {
         TORCH_CHECK(isVarlenQ, "seqused_q requires cu_seqlens_q");
         const at::Tensor& usedQ = seqused_q_.value();
@@ -385,7 +393,12 @@ mx_fwd_host_impl(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, 
 
     auto requireMxScale = [&](const at::Tensor& s, const char* name) {
         TORCH_CHECK(s.device() == q.device(), name, " must be on the query NPU device");
-        TORCH_CHECK(s.is_contiguous(), name, " must be contiguous");
+        // A byte-permuted layout whose innermost E8M0 pair axis is packed
+        // (stride(-1)==1, stride(-2)==2) is accepted directly: the direct-read
+        // plan walks its token/head/batch strides and the canonical path only
+        // merges that packed pair axis. Anything else must be contiguous.
+        const bool packedPairs = s.dim() >= 2 && s.size(-1) == 2 && s.stride(-1) == 1 && s.stride(-2) == 2;
+        TORCH_CHECK(s.is_contiguous() || packedPairs, name, " must be contiguous");
         TORCH_CHECK(s.scalar_type() == at::kByte || s.scalar_type() == at::ScalarType::Float8_e8m0fnu, name,
                     " must hold E8M0 bytes (torch.uint8 or torch.float8_e8m0fnu)");
     };
@@ -501,6 +514,9 @@ mx_fwd_host_impl(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, 
     at::Tensor mxMetadata;
     const int64_t rawNumSplits = num_splits;
     if (build_scheduler_metadata) {
+        if (denseNoSeqK) {
+            seqlensK = at::full({batch}, at::Scalar(skvAllocated), q.options().dtype(at::kInt));
+        }
         uint32_t metadataBlockDim = aicCores;
         if (declaredQ > 0 && declaredQ <= 16 && declaredK < 1024) {
             const uint64_t decodeTaskUpperBound = static_cast<uint64_t>(batch) * static_cast<uint64_t>(numHeads);
@@ -508,7 +524,7 @@ mx_fwd_host_impl(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, 
                 metadataBlockDim = static_cast<uint32_t>(decodeTaskUpperBound);
             }
         }
-        const bool isVarlenKv = !seqused_k_.has_value();
+        const bool isVarlenKv = !seqused_k_.has_value() && !denseNoSeqK;
         FAMetadataArgs mArgs{};
         mArgs.cuSeqlensQAddr = isTnd ? reinterpret_cast<uint64_t>(cuQ.data_ptr()) : 0;
         mArgs.seqlensQAddr = seqused_q_.has_value() ? reinterpret_cast<uint64_t>(seqused_q_->data_ptr()) : 0;
@@ -656,6 +672,11 @@ mx_fwd_host_impl(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, 
                 }
                 TORCH_CHECK(tokOff <= k.size(0), "packed KV lengths exceed the allocated key token count ", k.size(0));
             }
+        } else if (denseNoSeqK) {
+            for (int64_t b = 0; b < batch; ++b) {
+                kvLens[b] = skvAllocated;
+            }
+            maxKvLen = skvAllocated;
         } else {
             at::Tensor kvLensCpu;
             if (seqused_k_.has_value()) {
@@ -729,6 +750,8 @@ mx_fwd_host_impl(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, 
         } else {
             if (seqused_k_.has_value()) {
                 kvLensT = seqused_k_->to(at::kLong);
+            } else if (denseNoSeqK) {
+                kvLensT = at::full({batch}, at::Scalar(skvAllocated), longOpts);
             } else {
                 TORCH_CHECK(!isBnsd, "BNSD KV requires per-batch KV lengths (size = batch), not a cumulative "
                                      "batch+1 list");
@@ -1273,10 +1296,13 @@ mx_fwd_host_impl(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, 
     }
 
     // ── 7. per-batch device metadata ───────────────────────────────────────
+    // For eager batch == 1 the two metadata arrays collapse to (qLen, kvLen)
+    // and token base 0, so they travel in reservedAddr with no H2D copy.
+    const bool inlineMeta = !capturing && batch == 1 && (!isTnd || qOffsets[0] == 0);
     at::Tensor seqlenMeta;
     at::Tensor tokenBase;
     at::Tensor directMeta;
-    if (!capturing) {
+    if (!capturing && !inlineMeta) {
         const at::Tensor seqlenMetaCpu = at::empty({batch, 2}, at::device(at::kCPU).dtype(at::kInt));
         const at::Tensor tokenBaseCpu = at::empty({batch, 2}, at::device(at::kCPU).dtype(at::kLong));
         {
@@ -1299,7 +1325,7 @@ mx_fwd_host_impl(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, 
         }
         seqlenMeta = seqlenMetaCpu.to(q.device());
         tokenBase = tokenBaseCpu.to(q.device());
-    } else {
+    } else if (capturing) {
         seqlenMeta = at::stack({qLensT.to(at::kInt).unsqueeze(1), kvLensT.to(at::kInt).unsqueeze(1)}, 1).contiguous();
         at::Tensor outBase;
         at::Tensor lseBase;
@@ -1385,9 +1411,16 @@ mx_fwd_host_impl(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, 
     args.partialOAddr = flashDecode ? AddrOf(partialO) : 0U;
     args.partialLseAddr = flashDecode ? AddrOf(partialLse) : 0U;
     args.pScaleDumpAddr = 0U; // production never reads the consumed L1P P scale back
-    args.seqlenMetaAddr = AddrOf(seqlenMeta);
-    args.tokenBaseAddr = AddrOf(tokenBase);
-    args.reservedAddr = 0U;
+    if (inlineMeta) {
+        args.seqlenMetaAddr = 0U;
+        args.tokenBaseAddr = 0U;
+        args.reservedAddr = (static_cast<uint64_t>(static_cast<uint32_t>(qLens[0])) << 32) |
+                            static_cast<uint64_t>(static_cast<uint32_t>(kvLens[0]));
+    } else {
+        args.seqlenMetaAddr = AddrOf(seqlenMeta);
+        args.tokenBaseAddr = AddrOf(tokenBase);
+        args.reservedAddr = 0U;
+    }
 
     args.batch = static_cast<uint32_t>(batch);
     args.numHeads = static_cast<uint32_t>(numHeads);

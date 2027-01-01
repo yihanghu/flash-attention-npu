@@ -314,39 +314,57 @@ def validate_block_scales(scales, q, k, v, *, layout="BSND", check_head_dims=Tru
 # --- canonicalization and native layout ---------------------------------------
 
 
-def canonicalize_scale(scale):
+def canonicalize_scale(scale, *, allow_strided=False):
     """Return a contiguous ``uint8`` scale with 16-byte aligned storage.
 
     Byte views avoid requiring E8M0 copy kernels while preserving the caller's
     encoded values instead of converting them numerically. Mirrors the FA4 DSL
     ``_resolve_mxfp8_scales(canonical=True)`` behaviour.
+
+    With ``allow_strided=True`` a byte view whose innermost pair axes are
+    packed (``stride(-1) == 1`` and ``stride(-2) == size(-1) == 2``) and whose
+    base pointer is 16-byte aligned is returned without a copy. That is the
+    native direct-read contract: the kernel walks the strided token/head/batch
+    axes itself. Any other layout still copies so the canonical path stays
+    valid.
     """
     if not isinstance(scale, torch.Tensor):
         raise TypeError("MXFP8 dequant scales must be tensors")
     # Fast path for already-canonical uint8 storage: avoid two no-op dispatch
     # calls per scale on every forward (the common native MX caller shape).
     if scale.dtype == torch.uint8:
-        if not scale.is_contiguous():
-            scale = scale.contiguous()
+        view = scale
     else:
-        scale = scale.view(torch.uint8)
-        if not scale.is_contiguous():
-            scale = scale.contiguous()
-    if scale.numel() and scale.data_ptr() % 16:
-        scale = scale.clone(memory_format=torch.contiguous_format)
-    return scale
+        view = scale.view(torch.uint8)
+    if (
+        allow_strided
+        and view.dim() >= 2
+        and view.size(-1) == 2
+        and view.stride(-1) == 1
+        and view.stride(-2) == 2
+    ):
+        if not view.numel() or view.data_ptr() % 16 == 0:
+            return view
+    if not view.is_contiguous():
+        view = view.contiguous()
+    if view.numel() and view.data_ptr() % 16:
+        view = view.clone(memory_format=torch.contiguous_format)
+    return view
 
 
-def to_native_scale(scale, *, layout, role):
+def to_native_scale(scale, *, layout, role, copy=True):
     """Convert one public scale tensor to the native head-major layout.
 
     The native entry takes ``[B, H, S, G, 2]`` for dense Q/K and
     ``[B, H, P, Dv, 2]`` for dense V (``[T, H, G, 2]`` / ``[capacity, H, Dv, 2]``
-    when packed). ``BSND`` needs a small permute plus a copy because scales are
-    only about 1/32 of the data volume; ``BNSD`` and ``TND`` are already
-    head-major and are returned unchanged (zero copy). Paged KV scales are
-    stored in the logical sequence layout, so they follow the dense rule of
-    their layout.
+    when packed). ``BSND`` needs a small permute; by default it is materialized
+    with a copy because scales are only about 1/32 of the data volume.
+    ``BNSD`` and ``TND`` are already head-major and are returned unchanged
+    (zero copy). Paged KV scales are stored in the logical sequence layout, so
+    they follow the dense rule of their layout.
+
+    ``copy=False`` keeps the permuted ``BSND`` view as a strided byte tensor so
+    the native host can read it in place through its direct-read stride plan.
     """
     if layout not in LAYOUTS:
         raise ValueError(f"layout must be one of {LAYOUTS}")
@@ -364,7 +382,8 @@ def to_native_scale(scale, *, layout, role):
     # same bytes through the supported uint8 kernel.
     if scale.dtype != torch.uint8:
         scale = scale.view(torch.uint8)
-    return scale.permute(0, 2, 1, *range(3, scale.dim())).contiguous()
+    viewed = scale.permute(0, 2, 1, *range(3, scale.dim()))
+    return viewed.contiguous() if copy else viewed
 
 
 def to_native_block_scales(scales, *, layout, v_head_dim=None):

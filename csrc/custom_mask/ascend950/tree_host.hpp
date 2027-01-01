@@ -95,7 +95,9 @@ inline std::vector<at::Tensor> TreeForward950(
             continue;
         }
         TORCH_CHECK((*scale)->device() == q.device(), name, " must be on the query NPU device");
-        TORCH_CHECK((*scale)->is_contiguous(), name, " must be contiguous");
+        const at::Tensor& s = **scale;
+        const bool packedPairs = s.dim() >= 2 && s.size(-1) == 2 && s.stride(-1) == 1 && s.stride(-2) == 2;
+        TORCH_CHECK(s.is_contiguous() || packedPairs, name, " must be contiguous");
         TORCH_CHECK(is_e8m0(*scale), name, " must hold E8M0 bytes (torch.uint8 or torch.float8_e8m0fnu)");
     }
     TORCH_CHECK(q.device().type() == at::kPrivateUse1, "query must be on NPU");

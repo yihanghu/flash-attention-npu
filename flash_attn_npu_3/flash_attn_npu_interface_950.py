@@ -484,17 +484,22 @@ def _to_native_mx_scales(
                 )
 
     q_native = _canonicalize_scale(
-        _pad_qk_scale_pairs(_to_native_scale(mx_scale_q, layout=name, role="q"), head_dim=dqk)
+        _pad_qk_scale_pairs(
+            _to_native_scale(mx_scale_q, layout=name, role="q", copy=False), head_dim=dqk
+        ),
+        allow_strided=True,
     )
     k_native = _canonicalize_scale(
         _pad_qk_scale_pairs(
-            _to_native_scale(mx_scale_k, layout=kv_scale_layout, role="k"), head_dim=dqk
-        )
+            _to_native_scale(mx_scale_k, layout=kv_scale_layout, role="k", copy=False),
+            head_dim=dqk,
+        ),
+        allow_strided=True,
     )
-    v_scale_native = _to_native_scale(mx_scale_v, layout=kv_scale_layout, role="v")
+    v_scale_native = _to_native_scale(mx_scale_v, layout=kv_scale_layout, role="v", copy=False)
     if v_pad_groups:
         v_scale_native = _pad_v_scale_groups(v_scale_native, seqlen=kv_capacity)
-    v_native = _canonicalize_scale(v_scale_native)
+    v_native = _canonicalize_scale(v_scale_native, allow_strided=True)
     return q_native, k_native, v_native
 
 
@@ -1476,7 +1481,11 @@ def _training_forward(
     num_splits=1,
     build_scheduler_metadata=False,
 ):
-    if seqused_k is None and cu_seqlens_q is None:
+    native_mx = (
+        _quant_mode(q, q_descale, k_descale, v_descale, mx_scale_q, mx_scale_k, mx_scale_v)
+        == _QUANT_MODE_MXFP8
+    )
+    if seqused_k is None and cu_seqlens_q is None and not native_mx:
         kv_seqlen = k.shape[2] if layout == _LAYOUT_BNSD else k.shape[1]
         seqused_k = torch.full(
             (q.shape[0],),
@@ -1485,7 +1494,24 @@ def _training_forward(
             device=k.device,
         )
 
-    return _flash_attn_forward(
+    forward = _flash_attn_forward
+    if native_mx and _can_use_eager_impl(
+        (
+            q,
+            k,
+            v,
+            cu_seqlens_q,
+            cu_seqlens_k,
+            seqused_q,
+            seqused_k,
+            scheduler_metadata,
+            mx_scale_q,
+            mx_scale_k,
+            mx_scale_v,
+        )
+    ):
+        forward = _flash_attn_forward_impl
+    return forward(
         q,
         k,
         v,
@@ -1605,7 +1631,7 @@ class FlashAttnFunc(torch.autograd.Function):
                 mx_scale_k=mx_scale_k,
                 mx_scale_v=mx_scale_v,
             )
-        if scheduler_metadata is None:
+        if scheduler_metadata is None and quant_mode != _QUANT_MODE_MXFP8:
             meta_cache_seqlens = torch.full(
                 (batch_size,), seqlen_k, dtype=torch.int32, device=q.device
             )
@@ -1757,7 +1783,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
         )
         # The packed varlen query (cu_seqlens_q present) is always TND, never BNSD.
         layout = _LAYOUT_TND
-        if scheduler_metadata is None:
+        if scheduler_metadata is None and quant_mode != _QUANT_MODE_MXFP8:
             scheduler_metadata = _get_scheduler_metadata_op(
                 cu_seqlens_q.numel() - 1,
                 max_seqlen_q,
@@ -2162,6 +2188,7 @@ def flash_attn_with_kvcache(
     empty_query = cu_seqlens_q is not None and q.shape[0] == 0 and max_seqlen_q == 0
     use_host_tiling = num_splits > 1 or fp8_decode or empty_query
     auto_kv_metadata = False
+    masked_kv = use_mask_context or attn_mask is not None or attn_mask_packed_keep is not None
     if scheduler_metadata is None and not use_host_tiling:
         # Only caller-supplied metadata is unsupported for a masked non-paged cache.
         # Under torch.compile the mask is resolved later, inside the custom op.
@@ -2209,52 +2236,57 @@ def flash_attn_with_kvcache(
             max_seqlen_k_bound = k_cache.shape[0]  # TND 3D non-paged fallback
         else:
             max_seqlen_k_bound = bsnd_seqlen_k
-        scheduler_metadata = get_scheduler_metadata(
-            batch_size=batch_size,
-            max_seqlen_q=max_q,
-            max_seqlen_k=max_seqlen_k_bound,
-            num_heads_q=num_heads_q,
-            num_heads_kv=kv_heads,
-            headdim=headdim,
-            headdim_v=headdim_v,
-            cache_seqlens=cache_seqlens,
-            qkv_dtype=q.dtype,
-            cu_seqlens_q=cu_seqlens_q,
-            page_size=page_size,
-            causal=causal,
-            window_size=window_size,
-            has_softcap=softcap > 0.0,
-            num_splits=num_splits,
-            quant_mode=quant_mode,
-        )
+        # Native MXFP8 self-schedules from the host plan; only the tree
+        # custom-mask path still consumes the AICPU metadata (for its live
+        # KV-length mask coverage validation). Unmasked MX calls skip launch.
+        if not native_mx or masked_kv:
+            scheduler_metadata = get_scheduler_metadata(
+                batch_size=batch_size,
+                max_seqlen_q=max_q,
+                max_seqlen_k=max_seqlen_k_bound,
+                num_heads_q=num_heads_q,
+                num_heads_kv=kv_heads,
+                headdim=headdim,
+                headdim_v=headdim_v,
+                cache_seqlens=cache_seqlens,
+                qkv_dtype=q.dtype,
+                cu_seqlens_q=cu_seqlens_q,
+                page_size=page_size,
+                causal=causal,
+                window_size=window_size,
+                has_softcap=softcap > 0.0,
+                num_splits=num_splits,
+                quant_mode=quant_mode,
+            )
     forward = _flash_attn_forward
     if (
-        scheduler_metadata is not None
-        and q.dtype in (torch.float16, torch.bfloat16)
-        and _can_use_eager_impl(
-            (
-                q,
-                k_cache,
-                v_cache,
-                k,
-                v,
-                qv,
-                cu_seqlens_q,
-                cu_seqlens_k_new,
-                cache_seqlens,
-                page_table,
-                cache_batch_idx,
-                cache_leftpad,
-                rotary_cos,
-                rotary_sin,
-                rotary_seqlens,
-                q_descale,
-                k_descale,
-                v_descale,
-                scheduler_metadata,
-                attn_mask,
-                attn_mask_packed_keep,
-            )
+        (scheduler_metadata is not None and q.dtype in (torch.float16, torch.bfloat16)) or native_mx
+    ) and _can_use_eager_impl(
+        (
+            q,
+            k_cache,
+            v_cache,
+            k,
+            v,
+            qv,
+            cu_seqlens_q,
+            cu_seqlens_k_new,
+            cache_seqlens,
+            page_table,
+            cache_batch_idx,
+            cache_leftpad,
+            rotary_cos,
+            rotary_sin,
+            rotary_seqlens,
+            q_descale,
+            k_descale,
+            v_descale,
+            scheduler_metadata,
+            attn_mask,
+            attn_mask_packed_keep,
+            mx_scale_q,
+            mx_scale_k,
+            mx_scale_v,
         )
     ):
         forward = _flash_attn_forward_impl

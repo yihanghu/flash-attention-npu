@@ -123,7 +123,11 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
             continue;
         }
         TORCH_CHECK((*scale)->device() == q.device(), name, " must be on the query NPU device");
-        TORCH_CHECK((*scale)->is_contiguous(), name, " must be contiguous");
+        // Packed-pair strided byte views (stride(-1)==1, stride(-2)==2) are
+        // accepted directly by the native MXFP8 direct-read stride plan.
+        const at::Tensor& s = **scale;
+        const bool packedPairs = s.dim() >= 2 && s.size(-1) == 2 && s.stride(-1) == 1 && s.stride(-2) == 2;
+        TORCH_CHECK(s.is_contiguous() || packedPairs, name, " must be contiguous");
         TORCH_CHECK(is_e8m0(*scale), name, " must hold E8M0 bytes (torch.uint8 or torch.float8_e8m0fnu)");
     }
     if (mx_mode) {

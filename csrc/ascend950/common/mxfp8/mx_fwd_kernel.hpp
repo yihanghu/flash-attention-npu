@@ -306,7 +306,9 @@ __aicore__ inline void MxFwdBody(const MxFwdArgs& a)
     GlobalTensor<ElementScale> gKScale;
     GlobalTensor<ElementScale> gVScale;
     GlobalTensor<int32_t> gSeqlenMeta;
-    gSeqlenMeta.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(a.seqlenMetaAddr));
+    if (a.seqlenMetaAddr != 0U) {
+        gSeqlenMeta.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(a.seqlenMetaAddr));
+    }
     GlobalTensor<int32_t> gPageTable;
     GlobalTensor<int64_t> gDirectMeta;
     const bool direct = a.directMode != 0U;
@@ -354,8 +356,11 @@ __aicore__ inline void MxFwdBody(const MxFwdArgs& a)
 
         // Per-batch exact KV tile count; both halves of the block read the same
         // metadata, so they agree on the split intervals.
-        const uint32_t qLen = static_cast<uint32_t>(gSeqlenMeta.GetValue(b * 2U));
-        const uint32_t kvLen = static_cast<uint32_t>(gSeqlenMeta.GetValue(b * 2U + 1U));
+        const bool inlineMeta = a.seqlenMetaAddr == 0U;
+        const uint32_t qLen = inlineMeta ? static_cast<uint32_t>(a.reservedAddr >> 32)
+                                         : static_cast<uint32_t>(gSeqlenMeta.GetValue(b * 2U));
+        const uint32_t kvLen = inlineMeta ? static_cast<uint32_t>(a.reservedAddr & 0xFFFFFFFFULL)
+                                          : static_cast<uint32_t>(gSeqlenMeta.GetValue(b * 2U + 1U));
         const uint32_t kvTiles = (kvLen + kvTile - 1U) / kvTile;
         const uint32_t tileStart = static_cast<uint32_t>(static_cast<uint64_t>(kvTiles) * split / numSplits);
         const uint32_t tileEnd = static_cast<uint32_t>(static_cast<uint64_t>(kvTiles) * (split + 1U) / numSplits);
@@ -616,8 +621,12 @@ __aicore__ inline void MxFwdBody(const MxFwdArgs& a)
 
     GlobalTensor<int32_t> gSeqlenMeta;
     GlobalTensor<int64_t> gTokenBase;
-    gSeqlenMeta.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(a.seqlenMetaAddr));
-    gTokenBase.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(a.tokenBaseAddr));
+    if (a.seqlenMetaAddr != 0U) {
+        gSeqlenMeta.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(a.seqlenMetaAddr));
+    }
+    if (a.tokenBaseAddr != 0U) {
+        gTokenBase.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(a.tokenBaseAddr));
+    }
 
     GlobalTensor<bfloat16_t> gOut;
     GlobalTensor<float> gLse;
@@ -668,10 +677,14 @@ __aicore__ inline void MxFwdBody(const MxFwdArgs& a)
 
         // Per-batch metadata, read once per task. Both halves of the block read
         // the same buffer, so they always agree on the task geometry.
-        const uint32_t qLen = static_cast<uint32_t>(gSeqlenMeta.GetValue(b * 2U));
-        const uint32_t kvLen = static_cast<uint32_t>(gSeqlenMeta.GetValue(b * 2U + 1U));
-        const uint64_t outTokBase = static_cast<uint64_t>(gTokenBase.GetValue(b * 2U));
-        const uint64_t lseTokBase = static_cast<uint64_t>(gTokenBase.GetValue(b * 2U + 1U));
+        const bool inlineMeta = a.seqlenMetaAddr == 0U;
+        const bool inlineTokenBase = a.tokenBaseAddr == 0U;
+        const uint32_t qLen = inlineMeta ? static_cast<uint32_t>(a.reservedAddr >> 32)
+                                         : static_cast<uint32_t>(gSeqlenMeta.GetValue(b * 2U));
+        const uint32_t kvLen = inlineMeta ? static_cast<uint32_t>(a.reservedAddr & 0xFFFFFFFFULL)
+                                          : static_cast<uint32_t>(gSeqlenMeta.GetValue(b * 2U + 1U));
+        const uint64_t outTokBase = inlineTokenBase ? 0ULL : static_cast<uint64_t>(gTokenBase.GetValue(b * 2U));
+        const uint64_t lseTokBase = inlineTokenBase ? 0ULL : static_cast<uint64_t>(gTokenBase.GetValue(b * 2U + 1U));
 
         const uint32_t qRowStart = qTileIdx * qRows;
         const uint32_t kvTiles = (kvLen + kvTile - 1U) / kvTile;

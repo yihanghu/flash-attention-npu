@@ -5,6 +5,7 @@ import weakref
 from typing import Any, Callable, Optional, Tuple
 
 import torch
+from torch.utils import _python_dispatch
 
 from flash_attn_npu_common.mxfp8_utils import (
     expected_paged_logical_scale_shapes as _expected_paged_logical_scale_shapes,
@@ -342,17 +343,22 @@ def _to_native_mx_scales(
                 )
 
     q_native = _canonicalize_scale(
-        _pad_qk_scale_pairs(_to_native_scale(mx_scale_q, layout=name, role="q"), head_dim=dqk)
+        _pad_qk_scale_pairs(
+            _to_native_scale(mx_scale_q, layout=name, role="q", copy=False), head_dim=dqk
+        ),
+        allow_strided=True,
     )
     k_native = _canonicalize_scale(
         _pad_qk_scale_pairs(
-            _to_native_scale(mx_scale_k, layout=kv_scale_layout, role="k"), head_dim=dqk
-        )
+            _to_native_scale(mx_scale_k, layout=kv_scale_layout, role="k", copy=False),
+            head_dim=dqk,
+        ),
+        allow_strided=True,
     )
-    v_scale_native = _to_native_scale(mx_scale_v, layout=kv_scale_layout, role="v")
+    v_scale_native = _to_native_scale(mx_scale_v, layout=kv_scale_layout, role="v", copy=False)
     if v_pad_groups:
         v_scale_native = _pad_v_scale_groups(v_scale_native, seqlen=kv_capacity)
-    v_native = _canonicalize_scale(v_scale_native)
+    v_native = _canonicalize_scale(v_scale_native, allow_strided=True)
     return q_native, k_native, v_native
 
 
@@ -576,10 +582,7 @@ def get_scheduler_metadata(
     return metadata
 
 
-@_torch_custom_op_wrapper(
-    "flash_attn_npu_4_C::_flash_attn_forward", mutates_args=(), device_types="npu"
-)
-def _flash_attn_forward(
+def _flash_attn_forward_impl(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -686,6 +689,33 @@ def _flash_attn_forward(
     )
 
     return out_t, softmax_lse
+
+
+_flash_attn_forward = _torch_custom_op_wrapper(
+    "flash_attn_npu_4_C::_flash_attn_forward", mutates_args=(), device_types="npu"
+)(_flash_attn_forward_impl)
+
+
+def _can_use_eager_impl(tensors, *, require_no_grad=True):
+    # Tracing, transforms and tensor overrides use the registered operators.
+    if torch.compiler.is_compiling() or torch.jit.is_tracing() or torch.jit.is_scripting():
+        return False
+    in_dispatch_mode = getattr(_python_dispatch, "is_in_torch_dispatch_mode", None)
+    if (
+        in_dispatch_mode is None
+        or in_dispatch_mode()
+        or torch.overrides._get_current_function_mode() is not None
+    ):
+        return False
+    if (
+        torch._C._are_functorch_transforms_active()
+        or torch._C._dispatch_tls_is_dispatch_key_included(torch._C.DispatchKey.Functionalize)
+    ):
+        return False
+    return all(
+        t is None or (type(t) is torch.Tensor and (not require_no_grad or not t.requires_grad))
+        for t in tensors
+    )
 
 
 @_torch_custom_op_wrapper(
@@ -958,14 +988,12 @@ class FlashAttnFunc(torch.autograd.Function):
         seqlen_k = k.shape[1]
 
         q_in, k_in, v_in = q, k, v
-        layout, q, k, v, out_transposed = _detect_layout(q, k, v, None, None)
-        if (
-            layout == _LAYOUT_BNSD
-            and _quant_mode(
-                q_in, q_descale, k_descale, v_descale, mx_scale_q, mx_scale_k, mx_scale_v
-            )
+        native_mx = (
+            _quant_mode(q_in, q_descale, k_descale, v_descale, mx_scale_q, mx_scale_k, mx_scale_v)
             == _QUANT_MODE_MXFP8
-        ):
+        )
+        layout, q, k, v, out_transposed = _detect_layout(q, k, v, None, None)
+        if layout == _LAYOUT_BNSD and native_mx:
             # `_detect_layout` handed the kernel transposed (BNSD-logical) views
             # of BSND-shaped operands. Native MX scales follow the caller's
             # logical operand shape, so convert them to the native head-major
@@ -988,14 +1016,36 @@ class FlashAttnFunc(torch.autograd.Function):
                 mx_scale_v=mx_scale_v,
             )
 
-        seqused_k = torch.full(
-            (batch_size,),
-            seqlen_k,
-            dtype=torch.int32,
-            device=q.device,
+        # Native MXFP8 dense calls derive the KV extent from the allocated
+        # operands on the host (no synthetic length tensor or D2H read).
+        seqused_k = (
+            None
+            if native_mx
+            else torch.full(
+                (batch_size,),
+                seqlen_k,
+                dtype=torch.int32,
+                device=q.device,
+            )
         )
 
-        out, softmax_lse = _flash_attn_forward(
+        forward = _flash_attn_forward
+        if native_mx and _can_use_eager_impl(
+            (
+                q,
+                k,
+                v,
+                qv,
+                gather_kv_indices,
+                seqused_k,
+                learnable_sink,
+                mx_scale_q,
+                mx_scale_k,
+                mx_scale_v,
+            )
+        ):
+            forward = _flash_attn_forward_impl
+        out, softmax_lse = forward(
             q,
             k,
             v,
@@ -1177,14 +1227,18 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
         seqused_q = _maybe_contiguous(seqused_q)
         seqused_k = _maybe_contiguous(seqused_k)
 
-        build_scheduler_metadata = (
+        native_mx = _quant_mode(
+            q, q_descale, k_descale, v_descale, mx_scale_q, mx_scale_k, mx_scale_v
+        ) == (_QUANT_MODE_MXFP8)
+        auto_metadata_requested = (
             scheduler_metadata is None
             and not disable_scheduler_metadata
             and (seqused_k is not None or cu_seqlens_k is not None)
         )
-        native_mx = _quant_mode(
-            q, q_descale, k_descale, v_descale, mx_scale_q, mx_scale_k, mx_scale_v
-        ) == (_QUANT_MODE_MXFP8)
+        # Native MXFP8 self-schedules from the host plan, so the AICPU metadata
+        # launch is pure per-call overhead on that route. Explicit metadata
+        # still takes the supplied-metadata provenance path below.
+        build_scheduler_metadata = auto_metadata_requested and not native_mx
         # The forward launch normalizes the SWA window against max_seqlen_k. A
         # declared bound can be looser than the actual lengths (paged KV: the
         # page capacity), so when the caller does not pin it, use the actual
@@ -1196,7 +1250,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
         # and BF16 keeps its existing explicit-bound requirement for capture.
         fwd_max_seqlen_k = max_seqlen_k
         if (
-            build_scheduler_metadata
+            auto_metadata_requested
             and max_seqlen_k is None
             and not (native_mx and torch.npu.is_current_stream_capturing())
         ):
@@ -1205,7 +1259,27 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
                 kv_seqlens = cu_seqlens_k[1:] - cu_seqlens_k[:-1]
             fwd_max_seqlen_k = int(kv_seqlens.max().item())
 
-        out, softmax_lse = _flash_attn_forward(
+        forward = _flash_attn_forward
+        if native_mx and _can_use_eager_impl(
+            (
+                q,
+                k,
+                v,
+                qv,
+                cu_seqlens_q,
+                cu_seqlens_k,
+                seqused_q,
+                seqused_k,
+                gather_kv_indices,
+                page_table,
+                learnable_sink,
+                mx_scale_q,
+                mx_scale_k,
+                mx_scale_v,
+            )
+        ):
+            forward = _flash_attn_forward_impl
+        out, softmax_lse = forward(
             q,
             k,
             v,

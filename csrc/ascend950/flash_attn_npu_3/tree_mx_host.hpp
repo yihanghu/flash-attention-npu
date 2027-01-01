@@ -244,7 +244,8 @@ tree_mx_fwd_host(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, 
 
     auto requireMxScale = [&](const at::Tensor& s, const char* name) {
         TORCH_CHECK(s.device() == q.device(), name, " must be on the query NPU device");
-        TORCH_CHECK(s.is_contiguous(), name, " must be contiguous");
+        const bool packedPairs = s.dim() >= 2 && s.size(-1) == 2 && s.stride(-1) == 1 && s.stride(-2) == 2;
+        TORCH_CHECK(s.is_contiguous() || packedPairs, name, " must be contiguous");
         TORCH_CHECK(s.scalar_type() == at::kByte || s.scalar_type() == at::ScalarType::Float8_e8m0fnu, name,
                     " must hold E8M0 bytes (torch.uint8 or torch.float8_e8m0fnu)");
     };
