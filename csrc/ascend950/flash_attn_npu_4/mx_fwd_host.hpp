@@ -665,6 +665,66 @@ mx_fwd_host_impl(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, 
         }
     }
 
+    // Eager paged TND decode with batch == 1 can likewise skip the host
+    // readback of cu_seqlens_q and seqused_k: the device reads qStart =
+    // cu_seqlens_q[0] and qLen = cu_seqlens_q[1] - cu_seqlens_q[0] directly,
+    // and the declared max_seqlen_q bounds every tile load / packing stride.
+    // The direct-read contract is checked against the declared bounds first.
+    bool deviceTndMeta = false;
+    if (!capturing && isTnd && paged && batch == 1 && !seqused_q_.has_value() && seqused_k_.has_value() &&
+        max_seqlen_q_.has_value() && max_seqlen_k_.has_value() && q.size(0) > 0 && declaredQ > 0 &&
+        declaredQ <= q.size(0) && declaredK > 0 && declaredK <= capKv && kScaleBytes.size(2) >= declaredK &&
+        vScaleBytes.size(2) >= (declaredK + 63) / 64) {
+        uint32_t trialHeadFusion = 1U;
+        uint32_t trialQTile = 0U;
+        chooseQGeometry(declaredQ, true, trialHeadFusion, trialQTile);
+        if (trialQTile != 0U) {
+            const uint64_t trialQSeqPad = RoundUpTo(static_cast<uint64_t>(declaredQ), trialQTile);
+            const bool fusedOk =
+                trialHeadFusion == 1U ||
+                (trialQSeqPad == trialQTile && CeilDivTo(static_cast<uint64_t>(declaredQ), trialQTile) == 1U);
+            if (fusedOk) {
+                const std::vector<int64_t> trialKvLens(1, declaredK);
+                const std::vector<int64_t> trialQOffsets(1, 0);
+                const std::vector<int64_t> trialKOff(1, 0);
+                const std::vector<int64_t> trialVOff(1, 0);
+                mx_direct::DirectInputs trial{};
+                trial.q = &q;
+                trial.k = &k;
+                trial.v = &v;
+                trial.qScale = &qScaleBytes;
+                trial.kScale = &kScaleBytes;
+                trial.vScale = &vScaleBytes;
+                trial.pageTable = &pageTable;
+                trial.isTnd = true;
+                trial.isBnsd = false;
+                trial.paged = true;
+                trial.capturing = false;
+                trial.batch = batch;
+                trial.numHeads = numHeads;
+                trial.numHeadsKv = numHeadsKv;
+                trial.seqlenQ = declaredQ;
+                trial.pageBlock = pageBlock;
+                trial.pageTableCols = pageTable.size(1);
+                trial.dqk = static_cast<uint32_t>(dqk);
+                trial.dv = static_cast<uint32_t>(dv);
+                trial.dqkPad = dqkPad;
+                trial.dvPad = dvPad;
+                trial.kvTile = kvTile;
+                trial.kGroups = kGroups;
+                trial.taskHeads = static_cast<uint32_t>(numHeads) / trialHeadFusion;
+                trial.headFusion = trialHeadFusion;
+                trial.effMaxQ = static_cast<uint32_t>(declaredQ);
+                trial.kvLens = &trialKvLens;
+                trial.qOffsets = &trialQOffsets;
+                trial.kSrcOffsets = &trialKOff;
+                trial.vScaleGroupOffsets = &trialVOff;
+                const mx_direct::DirectPlan trialPlan = mx_direct::BuildDirectPlan(trial);
+                deviceTndMeta = trialPlan.available;
+            }
+        }
+    }
+
     // ── 3. per-batch lengths / offsets ─────────────────────────────────────
     std::vector<int64_t> kvLens(batch, 0);
     std::vector<int64_t> qLens(batch, 0);
@@ -686,7 +746,14 @@ mx_fwd_host_impl(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, 
     at::Tensor qLensT, kvLensT, qOffsetsT, kSrcOffsetsT, vScaleGroupOffsetsT;
 
     if (!capturing) {
-        if (deviceKvLen) {
+        if (deviceTndMeta) {
+            qLens[0] = declaredQ;
+            kvLens[0] = declaredK;
+            qOffsets[0] = 0;
+            maxQLenActual = declaredQ;
+            minQLen = declaredQ;
+            maxKvLen = declaredK;
+        } else if (deviceKvLen) {
             for (int64_t b = 0; b < batch; ++b) {
                 qLens[b] = seqlenQ;
                 kvLens[b] = declaredK;
@@ -1492,7 +1559,17 @@ mx_fwd_host_impl(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, 
     args.partialOAddr = flashDecode ? AddrOf(partialO) : 0U;
     args.partialLseAddr = flashDecode ? AddrOf(partialLse) : 0U;
     args.pScaleDumpAddr = 0U; // production never reads the consumed L1P P scale back
-    if (deviceKvLen) {
+    if (deviceTndMeta) {
+        // Device TND metadata: qStart / qLen come from cu_seqlens_q and kvLen
+        // from seqused_k, all read by the kernel; maxQSeqlen travels inline as
+        // the declared Q bound. The output / partial token bases are derived
+        // from qStart on the device (tokenBaseAddr stays 0).
+        args.seqlenMetaAddr = 0U;
+        args.tokenBaseAddr = 0U;
+        args.reservedAddr = static_cast<uint64_t>(static_cast<uint32_t>(qLens[0])) << 32;
+        args.sequsedKAddr = reinterpret_cast<uint64_t>(seqused_k_->data_ptr());
+        args.cuSeqQAddr = reinterpret_cast<uint64_t>(cuQ.data_ptr());
+    } else if (deviceKvLen) {
         // qLen travels inline (all batches share seqlenQ); kvLen is read from
         // the caller's device seqused_k tensor by the kernel itself.
         args.seqlenMetaAddr = 0U;
@@ -1615,7 +1692,7 @@ mx_fwd_host_impl(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, 
     if (flashDecode && isTnd && totalQ > 0) {
         if (capturing) {
             restoreTndUnused = true;
-        } else {
+        } else if (!deviceTndMeta) {
             int64_t usedTotal = 0;
             for (int64_t b = 0; b < batch; ++b) {
                 usedTotal += qLens[b];
@@ -1668,6 +1745,12 @@ mx_fwd_host_impl(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, 
         combine.out = reinterpret_cast<uint8_t*>(out.data_ptr());
         combine.lseOut = return_lse ? reinterpret_cast<uint8_t*>(softmaxlse.data_ptr()) : nullptr;
         combine.virtualBatchIdx = nullptr;
+        if (deviceTndMeta) {
+            // The combine kernel reads [cu_seqlens_q[0], cu_seqlens_q[1]) on
+            // the device and skips unused packed rows, so no backup/restore is
+            // needed for this path.
+            combine.tokenRange = reinterpret_cast<uint8_t*>(cuQ.data_ptr());
+        }
         if (isTnd) {
             // TND partials are head-major token contiguous [S, H, T, dv] /
             // [S, H, T]; out is packed [T, H, dv] and LSE is [H, T].
@@ -1756,6 +1839,10 @@ mx_fwd_host_impl(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, 
                 c10_npu::NPUCachingAllocator::recordStream(tensor.storage().data_ptr(), current);
             }
         }
+    }
+    if (deviceTndMeta) {
+        c10_npu::NPUCachingAllocator::recordStream(cuQ.storage().data_ptr(), current);
+        c10_npu::NPUCachingAllocator::recordStream(seqused_k_->storage().data_ptr(), current);
     }
 
     if constexpr (kDumpPScale) {

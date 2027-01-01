@@ -179,6 +179,14 @@ struct MxFwdArgs {
     // declared bound and every KV tile read stays within the allocated scales
     // and KV cache (whole KV tiles, verified by the host before setting this).
     uint64_t sequsedKAddr{0};
+    // Per-batch Q start offset read directly from the caller's cu_seqlens_q
+    // (int32 [batch + 1]) device tensor (nil = Q lengths and offsets come from
+    // seqlenMeta / reservedAddr / tokenBase). Used by eager paged TND calls so
+    // the host can skip the cu_seqlens_q / seqused_k D2H readback: qStart is
+    // cu[b], qLen is cu[b + 1] - cu[b], the declared maxQSeqlen bounds every
+    // tile load, and the kernel packs each fused head's rows at stride
+    // maxQSeqlen so any qLen <= maxQSeqlen is safe.
+    uint64_t cuSeqQAddr{0};
 };
 
 // Cross-frontend ABI guard: the host TU fills this struct and the ASC TU reads
@@ -259,7 +267,8 @@ static_assert(offsetof(MxFwdArgs, directVScalePairStride) == 340, "cross-fronten
 static_assert(offsetof(MxFwdArgs, directVScaleHeadStride) == 344, "cross-frontend launch ABI");
 static_assert(offsetof(MxFwdArgs, directVScaleBatchStride) == 348, "cross-frontend launch ABI");
 static_assert(offsetof(MxFwdArgs, sequsedKAddr) == 352, "cross-frontend launch ABI");
-static_assert(sizeof(MxFwdArgs) == 360, "cross-frontend launch ABI");
+static_assert(offsetof(MxFwdArgs, cuSeqQAddr) == 360, "cross-frontend launch ABI");
+static_assert(sizeof(MxFwdArgs) == 368, "cross-frontend launch ABI");
 
 // Defined in the ASC translation unit (mx_fwd_kernel.cpp); the host TU must not
 // use ASC launch syntax. This entry ALWAYS instantiates the production kernel,

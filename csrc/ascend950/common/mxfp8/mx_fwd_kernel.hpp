@@ -307,11 +307,15 @@ __aicore__ inline void MxFwdBody(const MxFwdArgs& a)
     GlobalTensor<ElementScale> gVScale;
     GlobalTensor<int32_t> gSeqlenMeta;
     GlobalTensor<int32_t> gSequsedK;
+    GlobalTensor<int32_t> gCuSeqQ;
     if (a.seqlenMetaAddr != 0U) {
         gSeqlenMeta.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(a.seqlenMetaAddr));
     }
     if (a.sequsedKAddr != 0U) {
         gSequsedK.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(a.sequsedKAddr));
+    }
+    if (a.cuSeqQAddr != 0U) {
+        gCuSeqQ.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(a.cuSeqQAddr));
     }
     GlobalTensor<int32_t> gPageTable;
     GlobalTensor<int64_t> gDirectMeta;
@@ -361,9 +365,17 @@ __aicore__ inline void MxFwdBody(const MxFwdArgs& a)
         // Per-batch exact KV tile count; both halves of the block read the same
         // metadata, so they agree on the split intervals.
         const bool deviceKvLen = a.sequsedKAddr != 0U;
+        const bool deviceTndMeta = a.cuSeqQAddr != 0U;
         const bool inlineMeta = a.seqlenMetaAddr == 0U;
-        const uint32_t qLen = (deviceKvLen || inlineMeta) ? static_cast<uint32_t>(a.reservedAddr >> 32)
-                                                          : static_cast<uint32_t>(gSeqlenMeta.GetValue(b * 2U));
+        uint32_t qStart = 0U;
+        uint32_t qLen = 0U;
+        if (deviceTndMeta) {
+            qStart = static_cast<uint32_t>(gCuSeqQ.GetValue(b));
+            qLen = static_cast<uint32_t>(gCuSeqQ.GetValue(b + 1U)) - qStart;
+        } else {
+            qLen = (deviceKvLen || inlineMeta) ? static_cast<uint32_t>(a.reservedAddr >> 32)
+                                               : static_cast<uint32_t>(gSeqlenMeta.GetValue(b * 2U));
+        }
         const uint32_t kvLen = deviceKvLen ? static_cast<uint32_t>(gSequsedK.GetValue(b))
                                            : (inlineMeta ? static_cast<uint32_t>(a.reservedAddr & 0xFFFFFFFFULL)
                                                          : static_cast<uint32_t>(gSeqlenMeta.GetValue(b * 2U + 1U)));
@@ -379,6 +391,9 @@ __aicore__ inline void MxFwdBody(const MxFwdArgs& a)
         uint64_t directQTokOff = 0U;
         uint64_t directKTokOff = 0U;
         uint64_t directVScaleGroupOff = 0U;
+        if (deviceTndMeta) {
+            directQTokOff = static_cast<uint64_t>(qStart);
+        }
         if (direct && a.directMetaAddr != 0U) {
             const uint32_t metaRow = b * 3U;
             directQTokOff = static_cast<uint64_t>(gDirectMeta.GetValue(metaRow));
@@ -399,7 +414,7 @@ __aicore__ inline void MxFwdBody(const MxFwdArgs& a)
             // the first scale block) is copied as one Dn2Nz over all fused heads
             // from row 0; the heads sit at the scale head stride because a
             // single token cannot advance the token axis.
-            if (qLen == 1U) {
+            if (qLen == 1U && maxQSeqlen == 1U) {
                 for (uint32_t hl = 0U; hl < headFusion; ++hl) {
                     const uint32_t hq = h * headFusion + hl;
                     const uint64_t qDataOff = directQTokOff * a.directQTokenStride +
@@ -414,6 +429,8 @@ __aicore__ inline void MxFwdBody(const MxFwdArgs& a)
                 gQScale.SetGlobalBuffer(reinterpret_cast<__gm__ ElementScale*>(a.qScaleAddr + qScaleBaseOff));
                 qk.LoadQDirectScaleRows(gQScale, headFusion, a.directQScaleHeadStride, 0U);
             } else {
+                // Each head's rows land at physical row hl * maxQSeqlen so the
+                // fused A-scale copy always starts on a 16-row fractal block.
                 for (uint32_t hl = 0U; hl < headFusion; ++hl) {
                     const uint32_t hq = h * headFusion + hl;
                     const uint64_t qDataOff = directQTokOff * a.directQTokenStride +
@@ -424,7 +441,8 @@ __aicore__ inline void MxFwdBody(const MxFwdArgs& a)
                                                b64 * a.directQScaleBatchStride;
                     gQ.SetGlobalBuffer(reinterpret_cast<__gm__ ElementData*>(a.qAddr + qDataOff));
                     gQScale.SetGlobalBuffer(reinterpret_cast<__gm__ ElementScale*>(a.qScaleAddr + qScaleOff));
-                    qk.LoadQDirectRows(gQ, gQScale, qLen, a.directQTokenStride, a.directQScaleTokenStride, hl * qLen);
+                    qk.LoadQDirectRows(gQ, gQScale, qLen, a.directQTokenStride, a.directQScaleTokenStride,
+                                       hl * maxQSeqlen);
                 }
             }
             AscendC::PipeBarrier<PIPE_ALL>();
@@ -627,12 +645,16 @@ __aicore__ inline void MxFwdBody(const MxFwdArgs& a)
 
     GlobalTensor<int32_t> gSeqlenMeta;
     GlobalTensor<int32_t> gSequsedK;
+    GlobalTensor<int32_t> gCuSeqQ;
     GlobalTensor<int64_t> gTokenBase;
     if (a.seqlenMetaAddr != 0U) {
         gSeqlenMeta.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(a.seqlenMetaAddr));
     }
     if (a.sequsedKAddr != 0U) {
         gSequsedK.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(a.sequsedKAddr));
+    }
+    if (a.cuSeqQAddr != 0U) {
+        gCuSeqQ.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(a.cuSeqQAddr));
     }
     if (a.tokenBaseAddr != 0U) {
         gTokenBase.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(a.tokenBaseAddr));
@@ -688,15 +710,27 @@ __aicore__ inline void MxFwdBody(const MxFwdArgs& a)
         // Per-batch metadata, read once per task. Both halves of the block read
         // the same buffer, so they always agree on the task geometry.
         const bool deviceKvLen = a.sequsedKAddr != 0U;
+        const bool deviceTndMeta = a.cuSeqQAddr != 0U;
         const bool inlineMeta = a.seqlenMetaAddr == 0U;
         const bool inlineTokenBase = a.tokenBaseAddr == 0U;
-        const uint32_t qLen = (deviceKvLen || inlineMeta) ? static_cast<uint32_t>(a.reservedAddr >> 32)
-                                                          : static_cast<uint32_t>(gSeqlenMeta.GetValue(b * 2U));
+        uint32_t qStart = 0U;
+        uint32_t qLen = 0U;
+        if (deviceTndMeta) {
+            qStart = static_cast<uint32_t>(gCuSeqQ.GetValue(b));
+            qLen = static_cast<uint32_t>(gCuSeqQ.GetValue(b + 1U)) - qStart;
+        } else {
+            qLen = (deviceKvLen || inlineMeta) ? static_cast<uint32_t>(a.reservedAddr >> 32)
+                                               : static_cast<uint32_t>(gSeqlenMeta.GetValue(b * 2U));
+        }
         const uint32_t kvLen = deviceKvLen ? static_cast<uint32_t>(gSequsedK.GetValue(b))
                                            : (inlineMeta ? static_cast<uint32_t>(a.reservedAddr & 0xFFFFFFFFULL)
                                                          : static_cast<uint32_t>(gSeqlenMeta.GetValue(b * 2U + 1U)));
-        const uint64_t outTokBase = inlineTokenBase ? 0ULL : static_cast<uint64_t>(gTokenBase.GetValue(b * 2U));
-        const uint64_t lseTokBase = inlineTokenBase ? 0ULL : static_cast<uint64_t>(gTokenBase.GetValue(b * 2U + 1U));
+        const uint64_t outTokBase = deviceTndMeta
+                                        ? static_cast<uint64_t>(qStart) * numHeads * dv
+                                        : (inlineTokenBase ? 0ULL : static_cast<uint64_t>(gTokenBase.GetValue(b * 2U)));
+        const uint64_t lseTokBase =
+            deviceTndMeta ? static_cast<uint64_t>(qStart)
+                          : (inlineTokenBase ? 0ULL : static_cast<uint64_t>(gTokenBase.GetValue(b * 2U + 1U)));
 
         const uint32_t qRowStart = qTileIdx * qRows;
         const uint32_t kvTiles = (kvLen + kvTile - 1U) / kvTile;
@@ -745,10 +779,9 @@ __aicore__ inline void MxFwdBody(const MxFwdArgs& a)
         // neighbour's rows.
         uint32_t rowsInTile;
         if (headFusion > 1U) {
-            // Fused GQA heads pack headFusion heads of qLen rows into this tile.
-            // Dense FlashDecode writes every row of maxQSeqlen per head; direct
-            // and TND partials write only the used rows of this batch.
-            const uint32_t perHead = (a.flashDecode != 0U && partialLayout == 0U) ? maxQSeqlen : qLen;
+            // Fused GQA heads pack headFusion heads at stride maxQSeqlen rows
+            // into this tile; the store skips each head's padding rows past qLen.
+            const uint32_t perHead = maxQSeqlen;
             rowsInTile = headFusion * perHead;
             if (rowsInTile > qRows) {
                 rowsInTile = qRows;
@@ -774,6 +807,7 @@ __aicore__ inline void MxFwdBody(const MxFwdArgs& a)
         if (headFusion > 1U) {
             target.headFusion = headFusion;
             target.rowsPerHead = maxQSeqlen;
+            target.validRowsPerHead = qLen;
             target.rowBase = rowBase;
             if (a.flashDecode != 0U) {
                 uint64_t splitHead = 0U;

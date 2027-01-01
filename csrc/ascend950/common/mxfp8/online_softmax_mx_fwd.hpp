@@ -88,6 +88,9 @@ struct MxStoreTarget {
     // heads; LSE tokens are always contiguous (element stride 1).
     uint32_t headFusion{1};
     uint32_t rowsPerHead{0};
+    // Number of valid token rows per fused head (qLen). Padding rows past it
+    // are still processed / normalized in UB but never stored to GM.
+    uint32_t validRowsPerHead{0};
     uint32_t rowBase{0};
     uint32_t outHeadStride{0};
     uint32_t lseHeadStride{0};
@@ -234,6 +237,11 @@ __simd_vf__ inline void MxSoftmaxVf(__ubuf__ float* sStage, __ubuf__ float* rowM
             Mul(product, quotient, divisor, full);
             Sub(token, token, product, full);
         }
+        // Padding rows past qLen inside the fused tile are inactive for every
+        // column, exactly like rows past activeRows in the unfused path.
+        MaskReg mTokValid;
+        Compares<int32_t, AscendC::CMPMODE::LT>(mTokValid, token, qLen, full);
+        And(mActive, mActive, mTokValid, full);
     }
 
     RegTensor<float> maskValueReg;
@@ -1139,7 +1147,7 @@ class BlockOnlineSoftmaxMxFwd {
         headFusion_ = headFusion;
         rowsPerHead_ = (headFusion > 1U) ? maxQSeqlen : 0U;
         const uint32_t absRowBase = qRowStart + AscendC::GetSubBlockIdx() * subRows_;
-        const uint32_t physRows = (headFusion > 1U) ? (headFusion * qLen) : qLen;
+        const uint32_t physRows = (headFusion > 1U) ? (headFusion * maxQSeqlen) : qLen;
         if (physRows > absRowBase) {
             const uint32_t remain = physRows - absRowBase;
             activeRows_ = remain > subRows_ ? subRows_ : remain;
@@ -1242,25 +1250,36 @@ class BlockOnlineSoftmaxMxFwd {
                     const uint32_t physRow = t.rowBase + done;
                     const uint32_t hl = physRow / t.rowsPerHead;
                     const uint32_t tok0 = physRow - hl * t.rowsPerHead;
-                    uint32_t seg = t.rowsPerHead - tok0;
-                    if (seg > t.nrows - done) {
-                        seg = t.nrows - done;
+                    uint32_t seg = 0U;
+                    if (tok0 < t.validRowsPerHead) {
+                        seg = t.validRowsPerHead - tok0;
+                        if (seg > t.nrows - done) {
+                            seg = t.nrows - done;
+                        }
+                    } else {
+                        // Skip this head's remaining padding rows.
+                        seg = t.rowsPerHead - tok0;
+                        if (seg > t.nrows - done) {
+                            seg = t.nrows - done;
+                        }
                     }
-                    const uint64_t outBase = t.outRowBase + static_cast<uint64_t>(hl) * t.outHeadStride +
-                                             static_cast<uint64_t>(tok0) * t.outSeqStride;
-                    // The UB staging row pitch is dvPad bf16, which is exactly
-                    // AlignUp(dv * 2, 32) because dvPad = RoundUp(dv, 16): the
-                    // source stride is always 0 and only the GM side needs one.
-                    AscendC::DataCopyPad(gOut[outBase], oOut_[done * dvPad_],
-                                         AscendC::DataCopyExtParams(
-                                             static_cast<uint16_t>(seg),
-                                             static_cast<uint32_t>(dv_ * sizeof(bfloat16_t)), 0U,
-                                             static_cast<uint32_t>((t.outSeqStride - dv_) * sizeof(bfloat16_t)), 0U));
-                    if (t.writeLse != 0U) {
-                        const uint64_t lseBase = t.lseRowBase + static_cast<uint64_t>(hl) * t.lseHeadStride + tok0;
+                    if (tok0 < t.validRowsPerHead) {
+                        const uint64_t outBase = t.outRowBase + static_cast<uint64_t>(hl) * t.outHeadStride +
+                                                 static_cast<uint64_t>(tok0) * t.outSeqStride;
+                        // The UB staging row pitch is dvPad bf16, which is exactly
+                        // AlignUp(dv * 2, 32) because dvPad = RoundUp(dv, 16): the
+                        // source stride is always 0 and only the GM side needs one.
                         AscendC::DataCopyPad(
-                            gLse[lseBase], bcast_[done * 8U],
-                            AscendC::DataCopyExtParams(static_cast<uint16_t>(seg), sizeof(float), 0U, 0U, 0U));
+                            gOut[outBase], oOut_[done * dvPad_],
+                            AscendC::DataCopyExtParams(
+                                static_cast<uint16_t>(seg), static_cast<uint32_t>(dv_ * sizeof(bfloat16_t)), 0U,
+                                static_cast<uint32_t>((t.outSeqStride - dv_) * sizeof(bfloat16_t)), 0U));
+                        if (t.writeLse != 0U) {
+                            const uint64_t lseBase = t.lseRowBase + static_cast<uint64_t>(hl) * t.lseHeadStride + tok0;
+                            AscendC::DataCopyPad(
+                                gLse[lseBase], bcast_[done * 8U],
+                                AscendC::DataCopyExtParams(static_cast<uint16_t>(seg), sizeof(float), 0U, 0U, 0U));
+                        }
                     }
                     done += seg;
                 }
@@ -1318,22 +1337,32 @@ class BlockOnlineSoftmaxMxFwd {
                     const uint32_t physRow = t.rowBase + done;
                     const uint32_t hl = physRow / t.rowsPerHead;
                     const uint32_t tok0 = physRow - hl * t.rowsPerHead;
-                    uint32_t seg = t.rowsPerHead - tok0;
-                    if (seg > t.nrows - done) {
-                        seg = t.nrows - done;
+                    uint32_t seg = 0U;
+                    if (tok0 < t.validRowsPerHead) {
+                        seg = t.validRowsPerHead - tok0;
+                        if (seg > t.nrows - done) {
+                            seg = t.nrows - done;
+                        }
+                    } else {
+                        seg = t.rowsPerHead - tok0;
+                        if (seg > t.nrows - done) {
+                            seg = t.nrows - done;
+                        }
                     }
-                    const uint64_t outBase = t.outRowBase + static_cast<uint64_t>(hl) * t.outHeadStride +
-                                             static_cast<uint64_t>(tok0) * t.outSeqStride;
-                    AscendC::DataCopyPad(
-                        gPartialO[outBase], oAcc_[done * dvPad_],
-                        AscendC::DataCopyExtParams(static_cast<uint16_t>(seg),
-                                                   static_cast<uint32_t>(dv_ * sizeof(float)), f32SrcStride,
-                                                   static_cast<uint32_t>((t.outSeqStride - dv_) * sizeof(float)), 0U));
-                    if (t.writeLse != 0U) {
-                        const uint64_t lseBase = t.lseRowBase + static_cast<uint64_t>(hl) * t.lseHeadStride + tok0;
-                        AscendC::DataCopyPad(
-                            gPartialLse[lseBase], bcast_[done * 8U],
-                            AscendC::DataCopyExtParams(static_cast<uint16_t>(seg), sizeof(float), 0U, 0U, 0U));
+                    if (tok0 < t.validRowsPerHead) {
+                        const uint64_t outBase = t.outRowBase + static_cast<uint64_t>(hl) * t.outHeadStride +
+                                                 static_cast<uint64_t>(tok0) * t.outSeqStride;
+                        AscendC::DataCopyPad(gPartialO[outBase], oAcc_[done * dvPad_],
+                                             AscendC::DataCopyExtParams(
+                                                 static_cast<uint16_t>(seg), static_cast<uint32_t>(dv_ * sizeof(float)),
+                                                 f32SrcStride,
+                                                 static_cast<uint32_t>((t.outSeqStride - dv_) * sizeof(float)), 0U));
+                        if (t.writeLse != 0U) {
+                            const uint64_t lseBase = t.lseRowBase + static_cast<uint64_t>(hl) * t.lseHeadStride + tok0;
+                            AscendC::DataCopyPad(
+                                gPartialLse[lseBase], bcast_[done * 8U],
+                                AscendC::DataCopyExtParams(static_cast<uint16_t>(seg), sizeof(float), 0U, 0U, 0U));
+                        }
                     }
                     done += seg;
                 }
@@ -1378,11 +1407,12 @@ class BlockOnlineSoftmaxMxFwd {
             int32_t firstRow = static_cast<int32_t>(absRowBase);
             int32_t lastRow = firstRow + static_cast<int32_t>(activeRows_) - 1;
             if (rowsPerHead_ > 0U) {
-                // Fused rows map to token = physicalRow % rowsPerHead (qLen).
-                // When the sub-core's contiguous physical rows wrap a head
-                // boundary, conservatively intersect over all qLen tokens.
+                // Fused rows map to token = physicalRow % rowsPerHead. When a
+                // head has padding rows (qLen < rowsPerHead) or the sub-core's
+                // contiguous physical rows wrap a head boundary, conservatively
+                // intersect over all qLen tokens.
                 const uint32_t tokStart = absRowBase % rowsPerHead_;
-                if (tokStart + activeRows_ > rowsPerHead_) {
+                if (rowsPerHead_ != static_cast<uint32_t>(qLen) || tokStart + activeRows_ > rowsPerHead_) {
                     firstRow = 0;
                     lastRow = qLen - 1;
                 } else {
@@ -1418,7 +1448,8 @@ class BlockOnlineSoftmaxMxFwd {
         }
 
         fusedDone_ = false;
-        if (maskMode == 0U && activeRows_ > 0U && softcapValue_ <= 0.0f && scaleValue_ > 0.0f) {
+        if (maskMode == 0U && activeRows_ > 0U && softcapValue_ <= 0.0f && scaleValue_ > 0.0f &&
+            (rowsPerHead_ == 0U || rowsPerHead_ == static_cast<uint32_t>(qLen))) {
             if (subRows_ == 64U) {
                 MxSoftmaxQuantFusedFullVf<64U>(
                     sStagePtr, rowMaxPtr, rowSumPtr, alphaPtr, reinterpret_cast<__ubuf__ uint8_t*>(p_.GetPhyAddr()),

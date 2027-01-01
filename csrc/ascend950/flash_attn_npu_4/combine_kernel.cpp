@@ -86,7 +86,7 @@ CATLASS_GLOBAL void FACombine(GM_ADDR outPartial, GM_ADDR lsePartial, GM_ADDR ou
                               uint32_t batch, uint32_t seqlen, uint32_t numHeads, uint32_t headDim, uint32_t tileRows,
                               int64_t oSplit, int64_t oBatch, int64_t oSeq, int64_t oHead, int64_t lSplit,
                               int64_t lBatch, int64_t lSeq, int64_t lHead, int64_t outBatch, int64_t outSeq,
-                              int64_t outHead, int64_t lseOutBatch, int64_t lseOutHead)
+                              int64_t outHead, int64_t lseOutBatch, int64_t lseOutHead, GM_ADDR tokenRange)
 {
 #ifdef __DAV_VEC__
     constexpr uint32_t kOutBytes = sizeof(OutDType);
@@ -149,6 +149,15 @@ CATLASS_GLOBAL void FACombine(GM_ADDR outPartial, GM_ADDR lsePartial, GM_ADDR ou
     if (virtualBatchIdx != nullptr) {
         gVirtualBatchIdx.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(virtualBatchIdx));
     }
+    AscendC::GlobalTensor<int32_t> gTokenRange;
+    const bool hasTokenRange = tokenRange != nullptr;
+    uint32_t tokenBegin = 0U;
+    uint32_t tokenEnd = 0U;
+    if (hasTokenRange) {
+        gTokenRange.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(tokenRange));
+        tokenBegin = static_cast<uint32_t>(gTokenRange.GetValue(0));
+        tokenEnd = static_cast<uint32_t>(gTokenRange.GetValue(1));
+    }
 
     const uint32_t rowBlocks = (seqlen + tileRows - 1U) / tileRows;
     const uint32_t headBatch = (isDense != 0U) ? (batch * numHeads) : numHeads;
@@ -163,9 +172,19 @@ CATLASS_GLOBAL void FACombine(GM_ADDR outPartial, GM_ADDR lsePartial, GM_ADDR ou
                                   ? static_cast<uint32_t>(gVirtualBatchIdx.GetValue(virtualBIdx))
                                   : virtualBIdx;
         const uint32_t hIdx = (isDense != 0U) ? (hb % numHeads) : hb;
-        const uint32_t s0 = rb * tileRows;
+        uint32_t s0 = rb * tileRows;
         const uint32_t remain = seqlen - s0;
-        const uint32_t nrows = (remain < tileRows) ? remain : tileRows;
+        uint32_t nrows = (remain < tileRows) ? remain : tileRows;
+        if (hasTokenRange) {
+            const uint32_t s1 = s0 + nrows;
+            const uint32_t lo = (s0 > tokenBegin) ? s0 : tokenBegin;
+            const uint32_t hi = (s1 < tokenEnd) ? s1 : tokenEnd;
+            if (lo >= hi) {
+                continue;
+            }
+            s0 = lo;
+            nrows = hi - lo;
+        }
 
         AscendC::Duplicate(lseUb, std::numeric_limits<float>::lowest(), static_cast<int32_t>(totalCount));
         AscendC::PipeBarrier<PIPE_V>();
@@ -401,7 +420,7 @@ inline void LaunchCombine(const CombineLaunchArgs& a)
     FACombine<OutDType><<<a.launchBlockDim, nullptr, a.aclStream>>>(
         a.outPartial, a.lsePartial, a.out, a.lseOut, a.virtualBatchIdx, a.isDense, a.writeLse, a.numSplits, a.batch,
         a.seqlen, a.numHeads, a.headDim, a.tileRows, a.oSplit, a.oBatch, a.oSeq, a.oHead, a.lSplit, a.lBatch, a.lSeq,
-        a.lHead, a.outBatch, a.outSeq, a.outHead, a.lseOutBatch, a.lseOutHead);
+        a.lHead, a.outBatch, a.outSeq, a.outHead, a.lseOutBatch, a.lseOutHead, a.tokenRange);
 }
 
 } // namespace FaCombine950
