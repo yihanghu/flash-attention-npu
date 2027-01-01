@@ -172,6 +172,13 @@ struct MxFwdArgs {
     uint32_t directVScalePairStride{0};
     uint32_t directVScaleHeadStride{0};
     uint32_t directVScaleBatchStride{0};
+    // Per-batch KV length read directly from the caller's int32 device tensor
+    // (nil = lengths come from seqlenMeta / reservedAddr). Every batch then
+    // shares qLen from reservedAddr >> 32, so eager decode paths can launch
+    // without a host readback of seqused_k; maxKvSeqlen is the caller's
+    // declared bound and every KV tile read stays within the allocated scales
+    // and KV cache (whole KV tiles, verified by the host before setting this).
+    uint64_t sequsedKAddr{0};
 };
 
 // Cross-frontend ABI guard: the host TU fills this struct and the ASC TU reads
@@ -251,7 +258,8 @@ static_assert(offsetof(MxFwdArgs, directKScaleBatchStride) == 336, "cross-fronte
 static_assert(offsetof(MxFwdArgs, directVScalePairStride) == 340, "cross-frontend launch ABI");
 static_assert(offsetof(MxFwdArgs, directVScaleHeadStride) == 344, "cross-frontend launch ABI");
 static_assert(offsetof(MxFwdArgs, directVScaleBatchStride) == 348, "cross-frontend launch ABI");
-static_assert(sizeof(MxFwdArgs) == 352, "cross-frontend launch ABI");
+static_assert(offsetof(MxFwdArgs, sequsedKAddr) == 352, "cross-frontend launch ABI");
+static_assert(sizeof(MxFwdArgs) == 360, "cross-frontend launch ABI");
 
 // Defined in the ASC translation unit (mx_fwd_kernel.cpp); the host TU must not
 // use ASC launch syntax. This entry ALWAYS instantiates the production kernel,

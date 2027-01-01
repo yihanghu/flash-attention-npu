@@ -575,6 +575,96 @@ mx_fwd_host_impl(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, 
         mxMetadata = metadata;
     }
 
+    // ── 2e. device-length fast path (eager decode) ─────────────────────────
+    // Eager non-TND decode calls with seqused_k + max_seqlen_k would otherwise
+    // pay a D2H sync for the per-batch lengths (it also decides which batches
+    // are live and how many pages / KV tiles they touch). When the direct-read
+    // contract already proves every read is inside the allocated cache / scale
+    // capacities for the caller's declared max_seqlen_k, the kernel can read
+    // seqused_k directly and the host only needs that declared bound for its
+    // geometry and schedule. Any actual length <= the bound is then safe with
+    // no host readback; anything outside the direct contract keeps the eager
+    // D2H path unchanged.
+    const uint32_t gqaGroup = static_cast<uint32_t>(numHeads / numHeadsKv);
+    auto chooseQGeometry = [&](int64_t maxQ, bool fusionUniform, uint32_t& headFusionOut, uint32_t& qTileOut) {
+        headFusionOut = 1U;
+        qTileOut = 0U;
+        if (maxQ > 0 && maxQ <= 16 && gqaGroup > 1U && static_cast<uint64_t>(maxQ) * gqaGroup <= 128U &&
+            fusionUniform) {
+            const uint32_t needRows = static_cast<uint32_t>(maxQ) * gqaGroup;
+            for (uint32_t cand : {32U, 64U, 128U}) {
+                if (cand >= needRows && GeometryFits(cand, kvTile, dqkPad, dvPad)) {
+                    headFusionOut = gqaGroup;
+                    qTileOut = cand;
+                    return;
+                }
+            }
+        }
+        headFusionOut = 1U;
+        auto firstFit = [&](std::initializer_list<uint32_t> cands) -> uint32_t {
+            for (uint32_t cand : cands) {
+                if (GeometryFits(cand, kvTile, dqkPad, dvPad)) {
+                    return cand;
+                }
+            }
+            return 0U;
+        };
+        if (maxQ <= 32) {
+            qTileOut = firstFit({32U, 64U, 128U});
+        } else if (maxQ <= 64) {
+            qTileOut = firstFit({64U, 32U});
+        } else {
+            qTileOut = firstFit({128U, 64U, 32U});
+        }
+    };
+
+    bool deviceKvLen = false;
+    if (!capturing && !isTnd && !denseNoSeqK && !seqused_q_.has_value() && seqused_k_.has_value() &&
+        max_seqlen_k_.has_value() && declaredK > 0 && declaredK <= capKv && kScaleBytes.size(2) >= declaredK &&
+        vScaleBytes.size(2) >= (declaredK + 63) / 64) {
+        uint32_t trialHeadFusion = 1U;
+        uint32_t trialQTile = 0U;
+        chooseQGeometry(seqlenQ, true, trialHeadFusion, trialQTile);
+        if (trialQTile != 0U) {
+            const uint64_t trialQSeqPad = RoundUpTo(static_cast<uint64_t>(seqlenQ), trialQTile);
+            const bool fusedOk = trialHeadFusion == 1U || (trialQSeqPad == trialQTile &&
+                                                           CeilDivTo(static_cast<uint64_t>(seqlenQ), trialQTile) == 1U);
+            if (fusedOk) {
+                const std::vector<int64_t> trialKvLens(static_cast<size_t>(batch), declaredK);
+                mx_direct::DirectInputs trial{};
+                trial.q = &q;
+                trial.k = &k;
+                trial.v = &v;
+                trial.qScale = &qScaleBytes;
+                trial.kScale = &kScaleBytes;
+                trial.vScale = &vScaleBytes;
+                trial.pageTable = paged ? &pageTable : nullptr;
+                trial.isTnd = false;
+                trial.isBnsd = isBnsd;
+                trial.paged = paged;
+                trial.capturing = false;
+                trial.batch = batch;
+                trial.numHeads = numHeads;
+                trial.numHeadsKv = numHeadsKv;
+                trial.seqlenQ = seqlenQ;
+                trial.pageBlock = pageBlock;
+                trial.pageTableCols = paged ? pageTable.size(1) : 0;
+                trial.dqk = static_cast<uint32_t>(dqk);
+                trial.dv = static_cast<uint32_t>(dv);
+                trial.dqkPad = dqkPad;
+                trial.dvPad = dvPad;
+                trial.kvTile = kvTile;
+                trial.kGroups = kGroups;
+                trial.taskHeads = static_cast<uint32_t>(numHeads) / trialHeadFusion;
+                trial.headFusion = trialHeadFusion;
+                trial.effMaxQ = static_cast<uint32_t>(seqlenQ);
+                trial.kvLens = &trialKvLens;
+                const mx_direct::DirectPlan trialPlan = mx_direct::BuildDirectPlan(trial);
+                deviceKvLen = trialPlan.available;
+            }
+        }
+    }
+
     // ── 3. per-batch lengths / offsets ─────────────────────────────────────
     std::vector<int64_t> kvLens(batch, 0);
     std::vector<int64_t> qLens(batch, 0);
@@ -596,130 +686,143 @@ mx_fwd_host_impl(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, 
     at::Tensor qLensT, kvLensT, qOffsetsT, kSrcOffsetsT, vScaleGroupOffsetsT;
 
     if (!capturing) {
-        if (isTnd) {
-            const at::Tensor cuQCpu = cuQ.to(at::Device(at::kCPU)).to(at::kLong);
-            const int64_t* cuQPtr = cuQCpu.data_ptr<int64_t>();
-            TORCH_CHECK(cuQPtr[0] >= 0, "950 backend (v4) requires non-negative Q and KV lengths");
-            for (int64_t b = 0; b < batch; ++b) {
-                TORCH_CHECK(cuQPtr[b + 1] >= cuQPtr[b], "950 backend (v4) requires non-negative Q and KV lengths");
-                qOffsets[b] = cuQPtr[b];
-            }
-            TORCH_CHECK(cuQPtr[batch] <= q.size(0), "cu_seqlens_q offsets exceed the allocated query token count ",
-                        q.size(0));
-            at::Tensor qUsedCpu;
-            if (seqused_q_.has_value()) {
-                qUsedCpu = seqused_q_->to(at::Device(at::kCPU)).to(at::kLong);
-            }
-            const int64_t* qUsedPtr = qUsedCpu.defined() ? qUsedCpu.data_ptr<int64_t>() : nullptr;
-            for (int64_t b = 0; b < batch; ++b) {
-                const int64_t regionLen = cuQPtr[b + 1] - cuQPtr[b];
-                const int64_t qLen = qUsedPtr != nullptr ? qUsedPtr[b] : regionLen;
-                TORCH_CHECK(qLen >= 0, "950 backend (v4) requires non-negative Q and KV lengths");
-                if (qUsedPtr != nullptr) {
-                    TORCH_CHECK(qLen <= regionLen, "seqused_q must lie within the allocated sequence length");
-                }
-                qLens[b] = qLen;
-                maxQLenActual = std::max(maxQLenActual, qLen);
-                minQLen = std::min(minQLen, qLen);
-            }
-        } else {
+        if (deviceKvLen) {
             for (int64_t b = 0; b < batch; ++b) {
                 qLens[b] = seqlenQ;
+                kvLens[b] = declaredK;
             }
             maxQLenActual = seqlenQ;
             minQLen = seqlenQ;
-        }
-
-        if (isTnd && !paged) {
-            if (isVarlenK) {
-                const at::Tensor cuKCpu = cuK.to(at::Device(at::kCPU)).to(at::kLong);
-                const int64_t* cuKPtr = cuKCpu.data_ptr<int64_t>();
-                TORCH_CHECK(cuKPtr[0] >= 0, "950 backend (v4) requires non-negative Q and KV lengths");
+            maxKvLen = declaredK;
+        } else {
+            if (isTnd) {
+                const at::Tensor cuQCpu = cuQ.to(at::Device(at::kCPU)).to(at::kLong);
+                const int64_t* cuQPtr = cuQCpu.data_ptr<int64_t>();
+                TORCH_CHECK(cuQPtr[0] >= 0, "950 backend (v4) requires non-negative Q and KV lengths");
                 for (int64_t b = 0; b < batch; ++b) {
-                    TORCH_CHECK(cuKPtr[b + 1] >= cuKPtr[b], "950 backend (v4) requires non-negative Q and KV lengths");
-                    kSrcOffsets[b] = cuKPtr[b];
+                    TORCH_CHECK(cuQPtr[b + 1] >= cuQPtr[b], "950 backend (v4) requires non-negative Q and KV lengths");
+                    qOffsets[b] = cuQPtr[b];
                 }
-                TORCH_CHECK(cuKPtr[batch] <= k.size(0), "cu_seqlens_k offsets exceed the allocated key token count ",
-                            k.size(0));
-                at::Tensor kvUsedCpu;
-                if (seqused_k_.has_value()) {
-                    kvUsedCpu = seqused_k_->to(at::Device(at::kCPU)).to(at::kLong);
+                TORCH_CHECK(cuQPtr[batch] <= q.size(0), "cu_seqlens_q offsets exceed the allocated query token count ",
+                            q.size(0));
+                at::Tensor qUsedCpu;
+                if (seqused_q_.has_value()) {
+                    qUsedCpu = seqused_q_->to(at::Device(at::kCPU)).to(at::kLong);
                 }
-                const int64_t* usedPtr = kvUsedCpu.defined() ? kvUsedCpu.data_ptr<int64_t>() : nullptr;
+                const int64_t* qUsedPtr = qUsedCpu.defined() ? qUsedCpu.data_ptr<int64_t>() : nullptr;
                 for (int64_t b = 0; b < batch; ++b) {
-                    const int64_t regionLen = cuKPtr[b + 1] - cuKPtr[b];
-                    const int64_t len = usedPtr != nullptr ? usedPtr[b] : regionLen;
-                    TORCH_CHECK(len >= 0, "950 backend (v4) requires non-negative Q and KV lengths");
-                    if (usedPtr != nullptr) {
-                        TORCH_CHECK(len <= regionLen, "seqused_k must lie within the allocated sequence length");
+                    const int64_t regionLen = cuQPtr[b + 1] - cuQPtr[b];
+                    const int64_t qLen = qUsedPtr != nullptr ? qUsedPtr[b] : regionLen;
+                    TORCH_CHECK(qLen >= 0, "950 backend (v4) requires non-negative Q and KV lengths");
+                    if (qUsedPtr != nullptr) {
+                        TORCH_CHECK(qLen <= regionLen, "seqused_q must lie within the allocated sequence length");
                     }
-                    kRegionLens[b] = regionLen;
-                    kvLens[b] = len;
-                    maxKvLen = std::max(maxKvLen, len);
+                    qLens[b] = qLen;
+                    maxQLenActual = std::max(maxQLenActual, qLen);
+                    minQLen = std::min(minQLen, qLen);
                 }
             } else {
-                const at::Tensor seqlensKCpu = seqused_k_->to(at::Device(at::kCPU)).to(at::kLong);
-                const int64_t* lenPtr = seqlensKCpu.data_ptr<int64_t>();
-                int64_t tokOff = 0;
+                for (int64_t b = 0; b < batch; ++b) {
+                    qLens[b] = seqlenQ;
+                }
+                maxQLenActual = seqlenQ;
+                minQLen = seqlenQ;
+            }
+
+            if (isTnd && !paged) {
+                if (isVarlenK) {
+                    const at::Tensor cuKCpu = cuK.to(at::Device(at::kCPU)).to(at::kLong);
+                    const int64_t* cuKPtr = cuKCpu.data_ptr<int64_t>();
+                    TORCH_CHECK(cuKPtr[0] >= 0, "950 backend (v4) requires non-negative Q and KV lengths");
+                    for (int64_t b = 0; b < batch; ++b) {
+                        TORCH_CHECK(cuKPtr[b + 1] >= cuKPtr[b],
+                                    "950 backend (v4) requires non-negative Q and KV lengths");
+                        kSrcOffsets[b] = cuKPtr[b];
+                    }
+                    TORCH_CHECK(cuKPtr[batch] <= k.size(0),
+                                "cu_seqlens_k offsets exceed the allocated key token count ", k.size(0));
+                    at::Tensor kvUsedCpu;
+                    if (seqused_k_.has_value()) {
+                        kvUsedCpu = seqused_k_->to(at::Device(at::kCPU)).to(at::kLong);
+                    }
+                    const int64_t* usedPtr = kvUsedCpu.defined() ? kvUsedCpu.data_ptr<int64_t>() : nullptr;
+                    for (int64_t b = 0; b < batch; ++b) {
+                        const int64_t regionLen = cuKPtr[b + 1] - cuKPtr[b];
+                        const int64_t len = usedPtr != nullptr ? usedPtr[b] : regionLen;
+                        TORCH_CHECK(len >= 0, "950 backend (v4) requires non-negative Q and KV lengths");
+                        if (usedPtr != nullptr) {
+                            TORCH_CHECK(len <= regionLen, "seqused_k must lie within the allocated sequence length");
+                        }
+                        kRegionLens[b] = regionLen;
+                        kvLens[b] = len;
+                        maxKvLen = std::max(maxKvLen, len);
+                    }
+                } else {
+                    const at::Tensor seqlensKCpu = seqused_k_->to(at::Device(at::kCPU)).to(at::kLong);
+                    const int64_t* lenPtr = seqlensKCpu.data_ptr<int64_t>();
+                    int64_t tokOff = 0;
+                    for (int64_t b = 0; b < batch; ++b) {
+                        const int64_t len = lenPtr[b];
+                        TORCH_CHECK(len >= 0, "950 backend (v4) requires non-negative Q and KV lengths");
+                        kRegionLens[b] = len;
+                        kvLens[b] = len;
+                        kSrcOffsets[b] = tokOff;
+                        tokOff += len;
+                        maxKvLen = std::max(maxKvLen, len);
+                    }
+                    TORCH_CHECK(tokOff <= k.size(0), "packed KV lengths exceed the allocated key token count ",
+                                k.size(0));
+                }
+            } else if (denseNoSeqK) {
+                for (int64_t b = 0; b < batch; ++b) {
+                    kvLens[b] = skvAllocated;
+                }
+                maxKvLen = skvAllocated;
+            } else {
+                at::Tensor kvLensCpu;
+                if (seqused_k_.has_value()) {
+                    kvLensCpu = seqused_k_->to(at::Device(at::kCPU)).to(at::kLong);
+                } else {
+                    if (isBnsd) {
+                        TORCH_CHECK(false, "BNSD KV requires per-batch KV lengths (size = batch), not a cumulative "
+                                           "batch+1 list");
+                    }
+                    const at::Tensor cuKCpu = cuK.to(at::Device(at::kCPU)).to(at::kLong);
+                    const int64_t* cuKPtr = cuKCpu.data_ptr<int64_t>();
+                    TORCH_CHECK(cuKPtr[0] >= 0, "950 backend (v4) requires non-negative Q and KV lengths");
+                    for (int64_t b = 0; b < batch; ++b) {
+                        TORCH_CHECK(cuKPtr[b + 1] >= cuKPtr[b],
+                                    "950 backend (v4) requires non-negative Q and KV lengths");
+                    }
+                    kvLensCpu = cuKCpu.slice(0, 1, batch + 1) - cuKCpu.slice(0, 0, batch);
+                }
+                const int64_t* lenPtr = kvLensCpu.data_ptr<int64_t>();
                 for (int64_t b = 0; b < batch; ++b) {
                     const int64_t len = lenPtr[b];
                     TORCH_CHECK(len >= 0, "950 backend (v4) requires non-negative Q and KV lengths");
-                    kRegionLens[b] = len;
                     kvLens[b] = len;
-                    kSrcOffsets[b] = tokOff;
-                    tokOff += len;
                     maxKvLen = std::max(maxKvLen, len);
                 }
-                TORCH_CHECK(tokOff <= k.size(0), "packed KV lengths exceed the allocated key token count ", k.size(0));
             }
-        } else if (denseNoSeqK) {
-            for (int64_t b = 0; b < batch; ++b) {
-                kvLens[b] = skvAllocated;
-            }
-            maxKvLen = skvAllocated;
-        } else {
-            at::Tensor kvLensCpu;
-            if (seqused_k_.has_value()) {
-                kvLensCpu = seqused_k_->to(at::Device(at::kCPU)).to(at::kLong);
-            } else {
-                if (isBnsd) {
-                    TORCH_CHECK(false, "BNSD KV requires per-batch KV lengths (size = batch), not a cumulative "
-                                       "batch+1 list");
-                }
-                const at::Tensor cuKCpu = cuK.to(at::Device(at::kCPU)).to(at::kLong);
-                const int64_t* cuKPtr = cuKCpu.data_ptr<int64_t>();
-                TORCH_CHECK(cuKPtr[0] >= 0, "950 backend (v4) requires non-negative Q and KV lengths");
+            if (isTnd && !paged) {
+                int64_t groups = 0;
                 for (int64_t b = 0; b < batch; ++b) {
-                    TORCH_CHECK(cuKPtr[b + 1] >= cuKPtr[b], "950 backend (v4) requires non-negative Q and KV lengths");
+                    vScaleGroupOffsets[b] = groups;
+                    groups += (kRegionLens[b] + 63) / 64;
                 }
-                kvLensCpu = cuKCpu.slice(0, 1, batch + 1) - cuKCpu.slice(0, 0, batch);
+                TORCH_CHECK(groups <= vScaleBytes.size(0), "mx_scale_v covers ", vScaleBytes.size(0),
+                            " key groups but the packed sequences need ", groups);
+            } else {
+                TORCH_CHECK(kScaleBytes.size(2) >= maxKvLen, "mx_scale_k covers ", kScaleBytes.size(2),
+                            " keys but the KV lengths reach ", maxKvLen);
+                const int64_t usedGroups = (maxKvLen + 63) / 64;
+                TORCH_CHECK(vScaleBytes.size(2) >= usedGroups, "mx_scale_v covers ", vScaleBytes.size(2),
+                            " key groups but the KV lengths need ", usedGroups);
             }
-            const int64_t* lenPtr = kvLensCpu.data_ptr<int64_t>();
-            for (int64_t b = 0; b < batch; ++b) {
-                const int64_t len = lenPtr[b];
-                TORCH_CHECK(len >= 0, "950 backend (v4) requires non-negative Q and KV lengths");
-                kvLens[b] = len;
-                maxKvLen = std::max(maxKvLen, len);
+            if (!paged && !isTnd) {
+                TORCH_CHECK(maxKvLen <= skvAllocated, "seqused_k / cu_seqlens_k exceed the allocated key/value length ",
+                            skvAllocated);
             }
-        }
-        if (isTnd && !paged) {
-            int64_t groups = 0;
-            for (int64_t b = 0; b < batch; ++b) {
-                vScaleGroupOffsets[b] = groups;
-                groups += (kRegionLens[b] + 63) / 64;
-            }
-            TORCH_CHECK(groups <= vScaleBytes.size(0), "mx_scale_v covers ", vScaleBytes.size(0),
-                        " key groups but the packed sequences need ", groups);
-        } else {
-            TORCH_CHECK(kScaleBytes.size(2) >= maxKvLen, "mx_scale_k covers ", kScaleBytes.size(2),
-                        " keys but the KV lengths reach ", maxKvLen);
-            const int64_t usedGroups = (maxKvLen + 63) / 64;
-            TORCH_CHECK(vScaleBytes.size(2) >= usedGroups, "mx_scale_v covers ", vScaleBytes.size(2),
-                        " key groups but the KV lengths need ", usedGroups);
-        }
-        if (!paged && !isTnd) {
-            TORCH_CHECK(maxKvLen <= skvAllocated, "seqused_k / cu_seqlens_k exceed the allocated key/value length ",
-                        skvAllocated);
         }
     } else {
         // Capture path: build the int64 length / offset tensors on device.
@@ -776,40 +879,11 @@ mx_fwd_host_impl(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, 
     // when every packed sequence uses the same length. Capture TND lengths are
     // device-only, so head fusion is disabled there.
     const bool uniformQ = capturing ? (!isTnd) : (minQLen == maxQLenActual);
-    const uint32_t gqaGroup = static_cast<uint32_t>(numHeads / numHeadsKv);
     uint32_t headFusion = 1U;
     uint32_t qTile = 0U;
-    if (effMaxQ > 0 && effMaxQ <= 16 && gqaGroup > 1U && static_cast<uint64_t>(effMaxQ) * gqaGroup <= 128U &&
-        uniformQ && !(capturing && isTnd)) {
-        const uint32_t needRows = static_cast<uint32_t>(effMaxQ) * gqaGroup;
-        for (uint32_t cand : {32U, 64U, 128U}) {
-            if (cand >= needRows && GeometryFits(cand, kvTile, dqkPad, dvPad)) {
-                headFusion = gqaGroup;
-                qTile = cand;
-                break;
-            }
-        }
-    }
-    if (qTile == 0U) {
-        headFusion = 1U;
-        auto firstFit = [&](std::initializer_list<uint32_t> cands) -> uint32_t {
-            for (uint32_t cand : cands) {
-                if (GeometryFits(cand, kvTile, dqkPad, dvPad)) {
-                    return cand;
-                }
-            }
-            return 0U;
-        };
-        if (effMaxQ <= 32) {
-            qTile = firstFit({32U, 64U, 128U});
-        } else if (effMaxQ <= 64) {
-            qTile = firstFit({64U, 32U});
-        } else {
-            qTile = firstFit({128U, 64U, 32U});
-        }
-        TORCH_CHECK(qTile != 0U, "native MXFP8 geometry does not fit the Ascend950 L1 / UB / L0 budget: dqk=", dqk,
-                    " dv=", dv, " dqkPad=", dqkPad, " dvPad=", dvPad);
-    }
+    chooseQGeometry(effMaxQ, uniformQ && !(capturing && isTnd), headFusion, qTile);
+    TORCH_CHECK(qTile != 0U, "native MXFP8 geometry does not fit the Ascend950 L1 / UB / L0 budget: dqk=", dqk,
+                " dv=", dv, " dqkPad=", dqkPad, " dvPad=", dvPad);
     const uint32_t taskHeads = static_cast<uint32_t>(numHeads) / headFusion;
     uint32_t qSeqPad = 0;
     uint32_t kvSeqPad = 0;
@@ -1303,14 +1377,19 @@ mx_fwd_host_impl(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, 
     at::Tensor tokenBase;
     at::Tensor directMeta;
     if (!capturing && !inlineMeta) {
-        const at::Tensor seqlenMetaCpu = at::empty({batch, 2}, at::device(at::kCPU).dtype(at::kInt));
+        at::Tensor seqlenMetaCpu;
+        if (!deviceKvLen) {
+            seqlenMetaCpu = at::empty({batch, 2}, at::device(at::kCPU).dtype(at::kInt));
+        }
         const at::Tensor tokenBaseCpu = at::empty({batch, 2}, at::device(at::kCPU).dtype(at::kLong));
         {
-            int32_t* meta = seqlenMetaCpu.data_ptr<int32_t>();
+            int32_t* meta = deviceKvLen ? nullptr : seqlenMetaCpu.data_ptr<int32_t>();
             int64_t* tok = tokenBaseCpu.data_ptr<int64_t>();
             for (int64_t b = 0; b < batch; ++b) {
-                meta[b * 2 + 0] = static_cast<int32_t>(qLens[b]);
-                meta[b * 2 + 1] = static_cast<int32_t>(kvLens[b]);
+                if (meta != nullptr) {
+                    meta[b * 2 + 0] = static_cast<int32_t>(qLens[b]);
+                    meta[b * 2 + 1] = static_cast<int32_t>(kvLens[b]);
+                }
                 if (isTnd) {
                     // out is packed [total_q, Hq, dv] and LSE is [Hq, total_q];
                     // batch b's row 0 starts at token cu_seqlens_q[b].
@@ -1323,7 +1402,9 @@ mx_fwd_host_impl(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, 
                 }
             }
         }
-        seqlenMeta = seqlenMetaCpu.to(q.device());
+        if (!deviceKvLen) {
+            seqlenMeta = seqlenMetaCpu.to(q.device());
+        }
         tokenBase = tokenBaseCpu.to(q.device());
     } else if (capturing) {
         seqlenMeta = at::stack({qLensT.to(at::kInt).unsqueeze(1), kvLensT.to(at::kInt).unsqueeze(1)}, 1).contiguous();
@@ -1411,7 +1492,14 @@ mx_fwd_host_impl(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, 
     args.partialOAddr = flashDecode ? AddrOf(partialO) : 0U;
     args.partialLseAddr = flashDecode ? AddrOf(partialLse) : 0U;
     args.pScaleDumpAddr = 0U; // production never reads the consumed L1P P scale back
-    if (inlineMeta) {
+    if (deviceKvLen) {
+        // qLen travels inline (all batches share seqlenQ); kvLen is read from
+        // the caller's device seqused_k tensor by the kernel itself.
+        args.seqlenMetaAddr = 0U;
+        args.tokenBaseAddr = inlineMeta ? 0U : AddrOf(tokenBase);
+        args.reservedAddr = static_cast<uint64_t>(static_cast<uint32_t>(qLens[0])) << 32;
+        args.sequsedKAddr = reinterpret_cast<uint64_t>(seqused_k_->data_ptr());
+    } else if (inlineMeta) {
         args.seqlenMetaAddr = 0U;
         args.tokenBaseAddr = 0U;
         args.reservedAddr = (static_cast<uint64_t>(static_cast<uint32_t>(qLens[0])) << 32) |
