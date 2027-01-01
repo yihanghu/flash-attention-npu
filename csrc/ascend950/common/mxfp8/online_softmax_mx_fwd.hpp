@@ -557,7 +557,8 @@ __simd_vf__ inline void MxQuantizeVf(__ubuf__ float* sStage, __ubuf__ uint8_t* p
 template <uint32_t kSubRows>
 __simd_vf__ inline void MxSoftmaxQuantFusedFullVf(__ubuf__ float* sStage, __ubuf__ float* rowMax,
                                                   __ubuf__ float* rowSum, __ubuf__ float* alphaUb, __ubuf__ uint8_t* p,
-                                                  __ubuf__ uint8_t* pScale, __ubuf__ uint8_t* scratch, float scale)
+                                                  __ubuf__ uint8_t* pScale, __ubuf__ uint8_t* scratch, float scale,
+                                                  uint32_t activeRows)
 {
     using namespace AscendC::MicroAPI;
     constexpr static CastTrait castTraitZero = {
@@ -588,6 +589,9 @@ __simd_vf__ inline void MxSoftmaxQuantFusedFullVf(__ubuf__ float* sStage, __ubuf
     MaskReg fullB8 = CreateMask<uint8_t, MaskPattern::ALL>();
     uint32_t rowCnt = kSubRows;
     MaskReg mSub = UpdateMask<float>(rowCnt);
+    uint32_t activeCnt = activeRows;
+    MaskReg mActive = UpdateMask<float>(activeCnt);
+    (void)mSub;
     __ubuf__ float* groupAmax = reinterpret_cast<__ubuf__ float*>(scratch + kMxScratchGroupAmax);
     __ubuf__ uint8_t* tempScale = scratch + kMxScratchTempScale;
     __ubuf__ uint8_t* tempPBase = scratch + kMxScratchTempP;
@@ -650,10 +654,10 @@ __simd_vf__ inline void MxSoftmaxQuantFusedFullVf(__ubuf__ float* sStage, __ubuf
     RegTensor<float> newMaxReg;
     RegTensor<float> alphaReg;
     LoadAlign(oldMax, rowMax);
-    Max(newMaxReg, oldMax, tileMax, mSub);
-    ExpSub(alphaReg, oldMax, newMaxReg, mSub);
-    StoreAlign(rowMax, newMaxReg, mSub);
-    StoreAlign(alphaUb, alphaReg, mSub);
+    Max(newMaxReg, oldMax, tileMax, mActive);
+    ExpSub(alphaReg, oldMax, newMaxReg, mActive);
+    StoreAlign(rowMax, newMaxReg, mActive);
+    StoreAlign(alphaUb, alphaReg, mActive);
 
     RegTensor<float> sum0, sum1, sum2, sum3, sum4, sum5, sum6, sum7;
     Duplicate(sum0, 0.0f, full);
@@ -788,9 +792,9 @@ __simd_vf__ inline void MxSoftmaxQuantFusedFullVf(__ubuf__ float* sStage, __ubuf
     RegTensor<float> newSumReg;
     LoadAlign(oldSum, rowSum);
     LoadAlign(alphaLoad, alphaUb);
-    Mul(newSumReg, oldSum, alphaLoad, mSub);
-    Add(newSumReg, newSumReg, sumVec, mSub);
-    StoreAlign(rowSum, newSumReg, mSub);
+    Mul(newSumReg, oldSum, alphaLoad, mActive);
+    Add(newSumReg, newSumReg, sumVec, mActive);
+    StoreAlign(rowSum, newSumReg, mActive);
 
     RegTensor<uint8_t> pIndex;
     LoadAlign(pIndex, scratch + kMxScratchPGather);
@@ -1414,19 +1418,19 @@ class BlockOnlineSoftmaxMxFwd {
         }
 
         fusedDone_ = false;
-        if (maskMode == 0U && activeRows_ == subRows_ && softcapValue_ <= 0.0f && scaleValue_ > 0.0f) {
+        if (maskMode == 0U && activeRows_ > 0U && softcapValue_ <= 0.0f && scaleValue_ > 0.0f) {
             if (subRows_ == 64U) {
                 MxSoftmaxQuantFusedFullVf<64U>(
                     sStagePtr, rowMaxPtr, rowSumPtr, alphaPtr, reinterpret_cast<__ubuf__ uint8_t*>(p_.GetPhyAddr()),
-                    reinterpret_cast<__ubuf__ uint8_t*>(pScale_.GetPhyAddr()), scratchPtr, scaleValue_);
+                    reinterpret_cast<__ubuf__ uint8_t*>(pScale_.GetPhyAddr()), scratchPtr, scaleValue_, activeRows_);
             } else if (subRows_ == 32U) {
                 MxSoftmaxQuantFusedFullVf<32U>(
                     sStagePtr, rowMaxPtr, rowSumPtr, alphaPtr, reinterpret_cast<__ubuf__ uint8_t*>(p_.GetPhyAddr()),
-                    reinterpret_cast<__ubuf__ uint8_t*>(pScale_.GetPhyAddr()), scratchPtr, scaleValue_);
+                    reinterpret_cast<__ubuf__ uint8_t*>(pScale_.GetPhyAddr()), scratchPtr, scaleValue_, activeRows_);
             } else {
                 MxSoftmaxQuantFusedFullVf<16U>(
                     sStagePtr, rowMaxPtr, rowSumPtr, alphaPtr, reinterpret_cast<__ubuf__ uint8_t*>(p_.GetPhyAddr()),
-                    reinterpret_cast<__ubuf__ uint8_t*>(pScale_.GetPhyAddr()), scratchPtr, scaleValue_);
+                    reinterpret_cast<__ubuf__ uint8_t*>(pScale_.GetPhyAddr()), scratchPtr, scaleValue_, activeRows_);
             }
             fusedDone_ = true;
             return;
