@@ -28,6 +28,7 @@ struct CombineLaunchArgs {
     uint8_t* lsePartial{nullptr};
     uint8_t* out{nullptr};
     uint8_t* lseOut{nullptr};
+    uint8_t* virtualBatchIdx{nullptr};
 
     int64_t oSplit{0};
     int64_t oBatch{0};
@@ -44,6 +45,10 @@ struct CombineLaunchArgs {
     int64_t outHead{0};
     int64_t lseOutBatch{0};
     int64_t lseOutHead{0};
+    // Optional device int32[2] token range (cu_seqlens_q slice for a single
+    // packed batch). When non-null, combine leaves rows outside
+    // [range[0], range[1]) untouched and skips their tiles.
+    uint8_t* tokenRange{nullptr};
 };
 
 // Cross-frontend ABI guard: the host TU builds this struct and the ASC TU
@@ -58,9 +63,11 @@ static_assert(offsetof(CombineLaunchArgs, launchBlockDim) == 16, "cross-frontend
 static_assert(offsetof(CombineLaunchArgs, isDense) == 20, "cross-frontend launch ABI");
 static_assert(offsetof(CombineLaunchArgs, tileRows) == 48, "cross-frontend launch ABI");
 static_assert(offsetof(CombineLaunchArgs, outPartial) == 56, "cross-frontend launch ABI");
-static_assert(offsetof(CombineLaunchArgs, oSplit) == 88, "cross-frontend launch ABI");
-static_assert(offsetof(CombineLaunchArgs, lseOutHead) == 184, "cross-frontend launch ABI");
-static_assert(sizeof(CombineLaunchArgs) == 192, "cross-frontend launch ABI");
+static_assert(offsetof(CombineLaunchArgs, virtualBatchIdx) == 88, "cross-frontend launch ABI");
+static_assert(offsetof(CombineLaunchArgs, oSplit) == 96, "cross-frontend launch ABI");
+static_assert(offsetof(CombineLaunchArgs, lseOutHead) == 192, "cross-frontend launch ABI");
+static_assert(offsetof(CombineLaunchArgs, tokenRange) == 200, "cross-frontend launch ABI");
+static_assert(sizeof(CombineLaunchArgs) == 208, "cross-frontend launch ABI");
 
 void launch_combine_fp16(const CombineLaunchArgs& args);
 void launch_combine_bf16(const CombineLaunchArgs& args);
