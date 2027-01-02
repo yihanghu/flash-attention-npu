@@ -1632,9 +1632,10 @@ __simd_vf__ inline void MxSoftmaxQuantFusedFullVfLegacy(__ubuf__ float* sStage, 
 }
 
 
-// Per-task online state reset.
-__simd_vf__ inline void MxResetStateVf(__ubuf__ float* rowMax, __ubuf__ float* rowSum, __ubuf__ float* oAcc,
-                                       uint32_t subRows, uint32_t dvPad)
+// Per-task online state reset. oAcc is no longer zeroed here: the first
+// visible tile copies oTmp straight into it (MxCopyOVf), and a task with no
+// visible tile zeros it lazily at the store (all-masked / empty KV).
+__simd_vf__ inline void MxResetStateVf(__ubuf__ float* rowMax, __ubuf__ float* rowSum, uint32_t subRows)
 {
     using namespace AscendC::MicroAPI;
     MaskReg full = CreateMask<float, MaskPattern::ALL>();
@@ -1646,10 +1647,71 @@ __simd_vf__ inline void MxResetStateVf(__ubuf__ float* rowMax, __ubuf__ float* r
     Duplicate(zero, 0.0f, full);
     StoreAlign(rowMax, initMax, mRows);
     StoreAlign(rowSum, zero, mRows);
+}
 
-    const uint32_t totalFloats = subRows * dvPad;
-    for (uint32_t off = 0U; off < totalFloats; off += 64U) {
-        StoreAlign(oAcc + off, zero, full);
+// First visible tile of a task: oAcc = oTmp (no zero-init, no alpha=0 rescale).
+__simd_vf__ inline void MxCopyOVf(__ubuf__ float* oAcc, __ubuf__ float* oTmp, uint32_t activeRows, uint32_t dvPad)
+{
+    using namespace AscendC::MicroAPI;
+    if (activeRows == 0U) {
+        return;
+    }
+    MaskReg full = CreateMask<float, MaskPattern::ALL>();
+    if ((dvPad & 63U) == 0U) {
+        const uint32_t totalFloats = activeRows * dvPad;
+        for (uint32_t off = 0U; off < totalFloats; off += 64U) {
+            RegTensor<float> v;
+            LoadAlign(v, oTmp + off);
+            StoreAlign(oAcc + off, v, full);
+        }
+        return;
+    }
+    for (uint32_t r = 0U; r < activeRows; ++r) {
+        __ubuf__ float* accRow = oAcc + r * dvPad;
+        __ubuf__ float* tmpRow = oTmp + r * dvPad;
+        for (uint32_t off = 0U; off < dvPad; off += 64U) {
+            uint32_t cnt = dvPad - off;
+            if (cnt > 64U) {
+                cnt = 64U;
+            }
+            uint32_t lanes = cnt;
+            MaskReg m = UpdateMask<float>(lanes);
+            RegTensor<float> v;
+            LoadAlign(v, tmpRow + off);
+            StoreAlign(accRow + off, v, m);
+        }
+    }
+}
+
+// Zero rows [rowBegin, rowEnd) of oAcc (no-visible-tile store or FD tail rows).
+__simd_vf__ inline void MxZeroORowsVf(__ubuf__ float* oAcc, uint32_t rowBegin, uint32_t rowEnd, uint32_t dvPad)
+{
+    using namespace AscendC::MicroAPI;
+    if (rowEnd <= rowBegin) {
+        return;
+    }
+    MaskReg full = CreateMask<float, MaskPattern::ALL>();
+    RegTensor<float> zero;
+    Duplicate(zero, 0.0f, full);
+    __ubuf__ float* base = oAcc + rowBegin * dvPad;
+    if ((dvPad & 63U) == 0U) {
+        const uint32_t totalFloats = (rowEnd - rowBegin) * dvPad;
+        for (uint32_t off = 0U; off < totalFloats; off += 64U) {
+            StoreAlign(base + off, zero, full);
+        }
+        return;
+    }
+    for (uint32_t r = 0U; r < rowEnd - rowBegin; ++r) {
+        __ubuf__ float* row = base + r * dvPad;
+        for (uint32_t off = 0U; off < dvPad; off += 64U) {
+            uint32_t cnt = dvPad - off;
+            if (cnt > 64U) {
+                cnt = 64U;
+            }
+            uint32_t lanes = cnt;
+            MaskReg m = UpdateMask<float>(lanes);
+            StoreAlign(row + off, zero, m);
+        }
     }
 }
 
@@ -2043,6 +2105,7 @@ class BlockOnlineSoftmaxMxFwd {
     __aicore__ inline void ResetState(uint32_t qRowStart, uint32_t qLen, uint32_t headFusion, uint32_t maxQSeqlen)
     {
         pendingO_ = false;
+        accumulated_ = false;
         emptyFilled_ = false;
         headFusion_ = headFusion;
         rowsPerHead_ = (headFusion > 1U) ? maxQSeqlen : 0U;
@@ -2056,8 +2119,7 @@ class BlockOnlineSoftmaxMxFwd {
         }
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(kStoreEventId);
         MxResetStateVf(reinterpret_cast<__ubuf__ float*>(rowMax_.GetPhyAddr()),
-                       reinterpret_cast<__ubuf__ float*>(rowSum_.GetPhyAddr()),
-                       reinterpret_cast<__ubuf__ float*>(oAcc_.GetPhyAddr()), subRows_, dvPad_);
+                       reinterpret_cast<__ubuf__ float*>(rowSum_.GetPhyAddr()), subRows_);
         AscendC::PipeBarrier<PIPE_V>();
     }
 
@@ -2131,6 +2193,9 @@ class BlockOnlineSoftmaxMxFwd {
     __aicore__ inline void StoreBf16(const MxStoreTarget& t, AscendC::GlobalTensor<bfloat16_t> gOut,
                                      AscendC::GlobalTensor<float> gLse)
     {
+        if (!accumulated_ && activeRows_ != 0U) {
+            MxZeroORowsVf(reinterpret_cast<__ubuf__ float*>(oAcc_.GetPhyAddr()), 0U, activeRows_, dvPad_);
+        }
         MxNormalizeCastBf16Vf(reinterpret_cast<__ubuf__ float*>(oAcc_.GetPhyAddr()),
                               reinterpret_cast<__ubuf__ bfloat16_t*>(oOut_.GetPhyAddr()),
                               reinterpret_cast<__ubuf__ float*>(rowSum_.GetPhyAddr()), activeRows_, dvPad_);
@@ -2214,6 +2279,16 @@ class BlockOnlineSoftmaxMxFwd {
                                             AscendC::GlobalTensor<float> gPartialO,
                                             AscendC::GlobalTensor<float> gPartialLse)
     {
+        // FlashDecode writes rows past qLen (activeRows_) as zeros, and a task
+        // with no visible tile never touched oAcc, so zero every row it will
+        // copy out.
+        const uint32_t tailEnd = t.nrows < subRows_ ? t.nrows : subRows_;
+        if (!accumulated_) {
+            const uint32_t zeroEnd = activeRows_ > tailEnd ? activeRows_ : tailEnd;
+            MxZeroORowsVf(reinterpret_cast<__ubuf__ float*>(oAcc_.GetPhyAddr()), 0U, zeroEnd, dvPad_);
+        } else if (t.nrows > activeRows_) {
+            MxZeroORowsVf(reinterpret_cast<__ubuf__ float*>(oAcc_.GetPhyAddr()), activeRows_, tailEnd, dvPad_);
+        }
         MxNormalizeFp32Vf(reinterpret_cast<__ubuf__ float*>(oAcc_.GetPhyAddr()),
                           reinterpret_cast<__ubuf__ float*>(rowSum_.GetPhyAddr()), activeRows_, dvPad_);
         AscendC::PipeBarrier<PIPE_V>();
@@ -2575,6 +2650,11 @@ class BlockOnlineSoftmaxMxFwd {
     __aicore__ inline void AccumulateO(uint32_t oStage, __ubuf__ float* alphaPtr)
     {
         __ubuf__ float* oTmpPtr = reinterpret_cast<__ubuf__ float*>(oTmpBase_.GetPhyAddr()) + oStage * oTmpStageFloats_;
+        if (!accumulated_) {
+            MxCopyOVf(reinterpret_cast<__ubuf__ float*>(oAcc_.GetPhyAddr()), oTmpPtr, activeRows_, dvPad_);
+            accumulated_ = true;
+            return;
+        }
         MxAccumulateOVf(reinterpret_cast<__ubuf__ float*>(oAcc_.GetPhyAddr()), oTmpPtr, alphaPtr, activeRows_, dvPad_);
     }
 
@@ -2611,6 +2691,7 @@ class BlockOnlineSoftmaxMxFwd {
     AscendC::LocalTensor<uint8_t> redTmp_;
     bool fusedDone_ = false;
     bool emptyFilled_{false};
+    bool accumulated_{false};
     bool pendingO_{false};
     uint32_t pendingOStage_{0U};
 };
