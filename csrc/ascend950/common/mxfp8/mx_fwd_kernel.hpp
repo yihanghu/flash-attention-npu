@@ -84,45 +84,82 @@ static_assert(fa950_mx_plan::P_L1_BUF_NUM == 3U, "L1P P hand-over owns flag ids 
 static_assert(fa950_mx_plan::UB_OTMP_BUF_STAGES == 2U, "O tmp hand-over owns flag ids 5..6");
 static_assert(fa950_mx_plan::KV_L1_BUF_NUM == 2U, "K / V L1 double buffering");
 
-// The production geometry must fit both budgets with the production staging and
-// WITHOUT any readback bytes: production never reads the consumed L1P P scale
-// back (design doc 10.5 decision 5).
-static_assert(fa950_mx_plan::UbFits(fa950_mx_plan::MakeUbPlanStaged(
-                  fa950_mx_plan::kProdQRows / 2U, fa950_mx_plan::kProdKvTile, 256U, fa950_mx_plan::kProdChunkRows,
-                  fa950_mx_plan::kProdRedTmpBytes, fa950_mx_plan::UB_S_BUF_STAGES, fa950_mx_plan::UB_OTMP_BUF_STAGES,
-                  0U)),
-              "production staged UB plan must fit at D=256");
-static_assert(fa950_mx_plan::UbFits(fa950_mx_plan::MakeUbPlanStaged(
-                  fa950_mx_plan::kProdQRowsD512 / 2U, fa950_mx_plan::kProdKvTile, 512U, fa950_mx_plan::kProdChunkRows,
-                  fa950_mx_plan::kProdRedTmpBytes, fa950_mx_plan::UB_S_BUF_STAGES, fa950_mx_plan::UB_OTMP_BUF_STAGES,
-                  0U)),
-              "production staged UB plan must fit at D=512");
-static_assert(fa950_mx_plan::MakeUbPlanStaged(fa950_mx_plan::kProdQRows / 2U, fa950_mx_plan::kProdKvTile, 128U,
-                                              fa950_mx_plan::kProdChunkRows, fa950_mx_plan::kProdRedTmpBytes,
-                                              fa950_mx_plan::UB_S_BUF_STAGES, fa950_mx_plan::UB_OTMP_BUF_STAGES, 0U)
-                      .readback ==
-                  fa950_mx_plan::MakeUbPlanStaged(fa950_mx_plan::kProdQRows / 2U, fa950_mx_plan::kProdKvTile, 128U,
-                                                  fa950_mx_plan::kProdChunkRows, fa950_mx_plan::kProdRedTmpBytes,
+// The production transposed geometry must fit both budgets with the production
+// staging and WITHOUT any readback bytes: production never reads the consumed
+// L1P P scale back (design doc 10.5 decision 5). The exact UB / L1 budget table
+// lives in mx_l1_plan.hpp (design doc 10.11); these guards pin the device-side
+// plan to the production constants and to the AIV scratch block.
+static_assert(fa950_mx_plan::UbFits(fa950_mx_plan::MakeUbPlanTransposed(fa950_mx_plan::kProdQRowsD128 / 2U,
+                                                                        fa950_mx_plan::kProdKvTile, 128U,
+                                                                        fa950_mx_plan::kProdTransposedRedTmpBytes,
+                                                                        fa950_mx_plan::UB_S_BUF_STAGES,
+                                                                        fa950_mx_plan::UB_OTMP_BUF_STAGES, 0U)),
+              "production transposed UB plan must fit at D=128");
+static_assert(fa950_mx_plan::UbFits(fa950_mx_plan::MakeUbPlanTransposed(fa950_mx_plan::kProdQRowsD128 / 2U,
+                                                                        fa950_mx_plan::kProdKvTile, 192U,
+                                                                        fa950_mx_plan::kProdTransposedRedTmpBytes,
+                                                                        fa950_mx_plan::UB_S_BUF_STAGES,
+                                                                        fa950_mx_plan::UB_OTMP_BUF_STAGES, 0U)),
+              "production transposed UB plan must fit at D=192");
+static_assert(fa950_mx_plan::UbFits(fa950_mx_plan::MakeUbPlanTransposed(fa950_mx_plan::kProdQRowsD256 / 2U,
+                                                                        fa950_mx_plan::kProdKvTile, 256U,
+                                                                        fa950_mx_plan::kProdTransposedRedTmpBytes,
+                                                                        fa950_mx_plan::UB_S_BUF_STAGES,
+                                                                        fa950_mx_plan::UB_OTMP_BUF_STAGES, 0U)),
+              "production transposed UB plan must fit at D=256 qRows=96");
+static_assert(fa950_mx_plan::UbFits(fa950_mx_plan::MakeUbPlanTransposed(fa950_mx_plan::kProdQRowsD512 / 2U,
+                                                                        fa950_mx_plan::kProdKvTile, 512U,
+                                                                        fa950_mx_plan::kProdTransposedRedTmpBytes,
+                                                                        fa950_mx_plan::UB_S_BUF_STAGES,
+                                                                        fa950_mx_plan::UB_OTMP_BUF_STAGES, 0U)),
+              "production transposed UB plan must fit at D=512 qRows=32");
+static_assert(fa950_mx_plan::MakeUbPlanTransposed(fa950_mx_plan::kProdQRows / 2U, fa950_mx_plan::kProdKvTile, 512U,
+                                                  fa950_mx_plan::kProdTransposedRedTmpBytes,
                                                   fa950_mx_plan::UB_S_BUF_STAGES, fa950_mx_plan::UB_OTMP_BUF_STAGES, 0U)
-                      .total,
+                      .total == 246272U,
+              "production transposed UB plan must fit D=512 qRows=64 (246272 B)");
+static_assert(fa950_mx_plan::UbFits(fa950_mx_plan::MakeUbPlanTransposed(fa950_mx_plan::kProdQRowsD256 / 2U,
+                                                                        fa950_mx_plan::kProdKvTile256, 128U,
+                                                                        fa950_mx_plan::kProdTransposedRedTmpBytes,
+                                                                        fa950_mx_plan::UB_S_BUF_STAGES,
+                                                                        fa950_mx_plan::UB_OTMP_BUF_STAGES, 0U)),
+              "production transposed UB plan must fit at D=128 qRows=96 kvTile=256");
+static_assert(fa950_mx_plan::MakeUbPlanTransposed(fa950_mx_plan::kProdQRowsD128 / 2U, fa950_mx_plan::kProdKvTile, 128U,
+                                                  fa950_mx_plan::kProdTransposedRedTmpBytes,
+                                                  fa950_mx_plan::UB_S_BUF_STAGES, fa950_mx_plan::UB_OTMP_BUF_STAGES, 0U)
+                      .readback == fa950_mx_plan::MakeUbPlanTransposed(fa950_mx_plan::kProdQRowsD128 / 2U,
+                                                                       fa950_mx_plan::kProdKvTile, 128U,
+                                                                       fa950_mx_plan::kProdTransposedRedTmpBytes,
+                                                                       fa950_mx_plan::UB_S_BUF_STAGES,
+                                                                       fa950_mx_plan::UB_OTMP_BUF_STAGES, 0U)
+                                       .total,
               "the production instance reserves no readback bytes at all");
 
 // The AIV chunk height must divide a sub-core's row block for every production
 // tile, otherwise the chunk loop would silently drop rows.
 static_assert((fa950_mx_plan::kProdQRows / 2U) % FaMxBlock::BlockOnlineSoftmaxMxFwd::kChunkRows == 0U,
               "subRows must be a whole number of 8-row chunks");
+static_assert((fa950_mx_plan::kProdQRowsD128 / 2U) % FaMxBlock::BlockOnlineSoftmaxMxFwd::kChunkRows == 0U,
+              "subRows must be a whole number of 8-row chunks at qRows=128");
+static_assert((fa950_mx_plan::kProdQRowsD256 / 2U) % 16U == 0U &&
+                  (fa950_mx_plan::kProdQRowsD256 / 2U) % FaMxBlock::BlockOnlineSoftmaxMxFwd::kChunkRows == 0U,
+              "subRows=48 must be 16-aligned and a whole number of 8-row chunks");
 static_assert((fa950_mx_plan::kProdQRowsD512 / 2U) % FaMxBlock::BlockOnlineSoftmaxMxFwd::kChunkRows == 0U,
               "subRows must be a whole number of 8-row chunks at D512");
 
 // The host picks the tile geometry by budgeting the SAME plan (mx_fwd_host.hpp
-// calls fa950_mx_plan::MakeUbPlanStaged / MakeL1Plan with kProdChunkRows and
-// kProdRedTmpBytes), while the device builds it from the block constants below.
-// Pin the two pairs together so a drift breaks the build instead of making the
-// host budget a UB plan the kernel never uses.
+// calls fa950_mx_plan::MakeUbPlanTransposed / MakeL1Plan with
+// kProdTransposedRedTmpBytes), while the device builds it from the block
+// constants below. Pin the two pairs together so a drift breaks the build
+// instead of making the host budget a UB plan the kernel never uses.
 static_assert(fa950_mx_plan::kProdChunkRows == FaMxBlock::BlockOnlineSoftmaxMxFwd::kChunkRows,
               "host-budgeted chunk rows must equal the AIV block's chunk rows");
-static_assert(fa950_mx_plan::kProdRedTmpBytes == FaMx::kReduceTmpBytes,
-              "host-budgeted reduction scratch must equal the quant block's reduction scratch");
+static_assert(fa950_mx_plan::kProdTransposedRedTmpBytes == FaMxBlock::kMxScratchBytes &&
+                  fa950_mx_plan::kProdTransposedRedTmpBytes == 11008U,
+              "host-budgeted reduction scratch must equal the production AIV scratch layout");
+static_assert(fa950_mx_plan::kProdKvTile / fa950_mx_plan::GROUP_SIZE == 4U &&
+                  fa950_mx_plan::kProdKvTile256 / fa950_mx_plan::GROUP_SIZE == 8U,
+              "production kvTile values must map to 4 / 8 KV groups");
 
 // Conservative tile visibility predicate, shared by the AIC and both AIVs so
 // every consumer skips exactly the same causal / sliding-window KV tiles. A tile
@@ -270,9 +307,9 @@ __aicore__ inline void MxFwdBody(const MxFwdArgs& a)
     const uint32_t readbackBytes = kDumpPScale ? 2U * fa950_mx_plan::PScaleHalfBytes(qRows, kvTile) : 0U;
     const auto l1Plan = fa950_mx_plan::MakeL1Plan(qRows, kvTile, dqkPad, dvPad, fa950_mx_plan::KV_L1_BUF_NUM,
                                                   fa950_mx_plan::P_L1_BUF_NUM);
-    const auto ubPlan = fa950_mx_plan::MakeUbPlanStaged(
-        subRows, kvTile, dvPad, FaMxBlock::BlockOnlineSoftmaxMxFwd::kChunkRows, FaMx::kReduceTmpBytes,
-        fa950_mx_plan::UB_S_BUF_STAGES, fa950_mx_plan::UB_OTMP_BUF_STAGES, readbackBytes);
+    const auto ubPlan = fa950_mx_plan::MakeUbPlanTransposed(
+        subRows, kvTile, dvPad, fa950_mx_plan::kProdTransposedRedTmpBytes, fa950_mx_plan::UB_S_BUF_STAGES,
+        fa950_mx_plan::UB_OTMP_BUF_STAGES, readbackBytes);
     ASCENDC_ASSERT((fa950_mx_plan::L1Fits(l1Plan)), { KERNEL_LOG(KERNEL_ERROR, "L1 plan does not fit"); });
     ASCENDC_ASSERT((fa950_mx_plan::UbFits(ubPlan)), { KERNEL_LOG(KERNEL_ERROR, "UB plan does not fit"); });
     ASCENDC_ASSERT((!kDumpPScale || (readbackBytes % 32U == 0U && readbackBytes > 0U)),

@@ -326,6 +326,14 @@ class BlockQkMatmulMxT {
           dqkPad_(dqkPad), kGroups_(dqkPad / FaMx::GROUP_SIZE)
     {}
 
+    // Production transposed-plan overload (design doc 10.11 P1-1).
+    __aicore__ inline BlockQkMatmulMxT(Catlass::Arch::Resource<ArchTag>& resource, const fa950_mx_plan::L1Plan& l1Plan,
+                                       const fa950_mx_plan::UbPlanTransposed& ubPlan, uint32_t qRows, uint32_t kvTile,
+                                       uint32_t dqkPad)
+        : resource_(resource), l1Plan_(l1Plan), ubPlan_{ubPlan.s, ubPlan.oTmp}, qRows_(qRows), kvTile_(kvTile),
+          dqkPad_(dqkPad), kGroups_(dqkPad / FaMx::GROUP_SIZE)
+    {}
+
     // Q is persistent across the KV tile loop. B side: GM ColumnMajor
     // (dqkPad, qRows), which is the native token-major [qRows][dqkPad] buffer
     // read transposed, lands in L1 nZ; its scale is the B-side nN tile.

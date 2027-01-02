@@ -410,6 +410,73 @@ FA950_MX_PLAN_INLINE constexpr bool UbFits(const UbPlanStaged& plan)
     return plan.total <= UB_CAPACITY;
 }
 
+// ─── production transposed UB plan (design doc 10.11) ───────────────────────
+//
+// Tight slice list actually used by BlockOnlineSoftmaxMxFwd (the legacy
+// UbPlanStaged above stays untouched for the gate / tree / verify paths).
+// The BF16 final-store staging buffer oOut aliases oTmp[0] instead of owning a
+// slice: StoreBf16 runs only after every tile's deferred O accumulation has
+// drained, and kStoreEventId orders that MTE3 store before the next task may
+// overwrite oTmp (AIC's next PV fixpipe cannot start before AIV writes the
+// next P, which happens after ResetState waits kStoreEventId). Alpha is no
+// longer allowed to borrow oOut and has its own two-stage slice.
+struct UbPlanTransposed {
+    uint32_t s;         // 2 stages, each AlignUb(subRows * kvStride * 4) fp32
+    uint32_t sBytes;    // one S stage
+    uint32_t oTmp;      // 2 stages, each AlignUb(subRows * dvPad * 4) fp32
+    uint32_t oTmpBytes; // one O tmp stage (stage 0 is also the oOut BF16 alias)
+    uint32_t oAcc;      // [subRows, dvPad] fp32 : online accumulator
+    uint32_t p;         // [subRows, kvStride] u8
+    uint32_t pScale;    // ScaleTileBytesA(subRows, kvGroups) u8, already L1 zZ
+    uint32_t bcast;     // [subRows, 8] fp32 : 32 B per row for Brcb
+    uint32_t chunk;     // [subRows] fp32 : LSE scratch
+    uint32_t rowMax;    // [subRows] fp32
+    uint32_t rowSum;    // [subRows] fp32
+    uint32_t alpha;     // 2 stages, each AlignUb(subRows * 4) fp32
+    uint32_t alphaBytes;
+    uint32_t redTmp;      // reduction / quant scratch (>= AlignUb(kMxScratchBytes = 11008))
+    uint32_t redTmpBytes; // one redTmp slice
+    uint32_t readback;    // debug-only L1 -> UB readback of the consumed L1P P scale
+    uint32_t total;
+};
+
+FA950_MX_PLAN_INLINE constexpr UbPlanTransposed MakeUbPlanTransposed(uint32_t subRows, uint32_t kvStride,
+                                                                     uint32_t dvPad, uint32_t redTmpBytes,
+                                                                     uint32_t sStages, uint32_t oStages,
+                                                                     uint32_t readbackBytes)
+{
+    const uint32_t kvGroups = kvStride / GROUP_SIZE;
+    const uint32_t rowBytes = AlignUb(subRows * sizeof(float));
+    const uint32_t sBytes = AlignUb(subRows * kvStride * sizeof(float));
+    const uint32_t oTmpBytes = AlignUb(subRows * dvPad * sizeof(float));
+
+    UbPlanTransposed plan{};
+    plan.sBytes = sBytes;
+    plan.oTmpBytes = oTmpBytes;
+    plan.alphaBytes = rowBytes;
+    plan.redTmpBytes = AlignUb(redTmpBytes);
+
+    plan.s = 0U;
+    plan.oTmp = plan.s + plan.sBytes * sStages;
+    plan.oAcc = plan.oTmp + plan.oTmpBytes * oStages;
+    plan.p = plan.oAcc + AlignUb(subRows * dvPad * sizeof(float));
+    plan.pScale = plan.p + AlignUb(subRows * kvStride);
+    plan.bcast = plan.pScale + AlignUb(ScaleTileBytesA(subRows, kvGroups));
+    plan.chunk = plan.bcast + AlignUb(subRows * 32U);
+    plan.rowMax = plan.chunk + rowBytes;
+    plan.rowSum = plan.rowMax + rowBytes;
+    plan.alpha = plan.rowSum + rowBytes;
+    plan.redTmp = plan.alpha + plan.alphaBytes * 2U;
+    plan.readback = plan.redTmp + AlignUb(redTmpBytes);
+    plan.total = plan.readback + AlignUb(readbackBytes);
+    return plan;
+}
+
+FA950_MX_PLAN_INLINE constexpr bool UbFits(const UbPlanTransposed& plan)
+{
+    return plan.total <= UB_CAPACITY;
+}
+
 // ─── budget guards ──────────────────────────────────────────────────────────
 
 FA950_MX_PLAN_INLINE constexpr bool L1Fits(const L1Plan& plan)
@@ -485,11 +552,16 @@ static_assert(UbFits(MakeUbPlan(64U, 256U, 80U, 8U, 16384U, 1024U)), "UB budget,
 // budget, so D512 uses qRows = 32 (subRows = 16) and 187488 B.
 
 constexpr uint32_t kProdQRowsD128 = 128U;
+constexpr uint32_t kProdQRowsD256 = 96U;
 constexpr uint32_t kProdQRows = 64U;
 constexpr uint32_t kProdQRowsD512 = 32U;
 constexpr uint32_t kProdKvTile = 128U;
+constexpr uint32_t kProdKvTile256 = 256U;
 constexpr uint32_t kProdChunkRows = 8U;
-constexpr uint32_t kProdRedTmpBytes = 16384U;
+constexpr uint32_t kProdRedTmpBytes = 16384U; // legacy UbPlanStaged / tree / verify
+// Production transposed AIV scratch covers the quantizer / softmax working set
+// (kMxScratchBytes in online_softmax_mx_fwd.hpp, pinned by the device build).
+constexpr uint32_t kProdTransposedRedTmpBytes = 11008U;
 
 static_assert(L1Fits(MakeL1Plan(kProdQRows, kProdKvTile, 64U, 64U, KV_L1_BUF_NUM, P_L1_BUF_NUM)), "L1, D=64");
 static_assert(MakeL1Plan(kProdQRows, kProdKvTile, 64U, 64U, KV_L1_BUF_NUM, P_L1_BUF_NUM).total == 65536U,
@@ -607,6 +679,94 @@ static_assert(kProdQRows * kProdKvTile * sizeof(float) <= L0C_CAPACITY, "L0C, QK
 static_assert(kProdQRows * 512U * sizeof(float) <= L0C_CAPACITY, "L0C, PV accumulator at dvPad=512");
 static_assert(kProdQRowsD512 * kProdKvTile * sizeof(float) <= L0C_CAPACITY, "L0C, QK accumulator at qRows=32");
 static_assert(kProdQRowsD512 * 512U * sizeof(float) <= L0C_CAPACITY, "L0C, PV accumulator at qRows=32 dvPad=512");
+
+// ─── production transposed budget table (design doc 10.11 P1-1/P1-2) ────────
+//
+// Exact contract table: UB totals include alpha double buffering and oOut
+// aliasing oTmp[0]; L1 totals come from the shared MakeL1Plan. Every entry
+// must fit UB_CAPACITY = 253952 B and L1_CAPACITY = 524288 B.
+constexpr auto kUbProdD128Q128 =
+    MakeUbPlanTransposed(64U, 128U, 128U, kProdTransposedRedTmpBytes, UB_S_BUF_STAGES, UB_OTMP_BUF_STAGES, 0U);
+constexpr auto kUbProdD192Q128 =
+    MakeUbPlanTransposed(64U, 128U, 192U, kProdTransposedRedTmpBytes, UB_S_BUF_STAGES, UB_OTMP_BUF_STAGES, 0U);
+constexpr auto kUbProdD256Q96 =
+    MakeUbPlanTransposed(48U, 128U, 256U, kProdTransposedRedTmpBytes, UB_S_BUF_STAGES, UB_OTMP_BUF_STAGES, 0U);
+constexpr auto kUbProdD512Q64 =
+    MakeUbPlanTransposed(32U, 128U, 512U, kProdTransposedRedTmpBytes, UB_S_BUF_STAGES, UB_OTMP_BUF_STAGES, 0U);
+constexpr auto kUbProdD128Q96Kv256 =
+    MakeUbPlanTransposed(48U, 256U, 128U, kProdTransposedRedTmpBytes, UB_S_BUF_STAGES, UB_OTMP_BUF_STAGES, 0U);
+
+static_assert(UbFits(kUbProdD128Q128) && kUbProdD128Q128.total == 186624U,
+              "UB budget table, production transposed D=128 q=128");
+static_assert(UbFits(kUbProdD192Q128) && kUbProdD192Q128.total == 235776U,
+              "UB budget table, production transposed D=192 q=128");
+static_assert(UbFits(kUbProdD256Q96) && kUbProdD256Q96.total == 216448U,
+              "UB budget table, production transposed D=256 q=96");
+static_assert(UbFits(kUbProdD512Q64) && kUbProdD512Q64.total == 246272U,
+              "UB budget table, production transposed D=512 q=64");
+static_assert(UbFits(kUbProdD128Q96Kv256) && kUbProdD128Q96Kv256.total == 198208U,
+              "UB budget table, production transposed D=128 q=96 kv=256");
+
+constexpr auto kL1ProdD128Q128 = MakeL1Plan(128U, 128U, 128U, 128U, KV_L1_BUF_NUM, P_L1_BUF_NUM);
+constexpr auto kL1ProdD192Q128 = MakeL1Plan(128U, 128U, 192U, 192U, KV_L1_BUF_NUM, P_L1_BUF_NUM);
+constexpr auto kL1ProdD256Q96 = MakeL1Plan(96U, 128U, 256U, 256U, KV_L1_BUF_NUM, P_L1_BUF_NUM);
+constexpr auto kL1ProdD512Q64 = MakeL1Plan(64U, 128U, 512U, 512U, KV_L1_BUF_NUM, P_L1_BUF_NUM);
+constexpr auto kL1ProdD128Q96Kv256 = MakeL1Plan(96U, 256U, 128U, 128U, KV_L1_BUF_NUM, P_L1_BUF_NUM);
+
+static_assert(L1Fits(kL1ProdD128Q128) && kL1ProdD128Q128.total == 135168U,
+              "L1 budget table, production transposed D=128 q=128");
+static_assert(L1Fits(kL1ProdD192Q128) && kL1ProdD192Q128.total == 178688U,
+              "L1 budget table, production transposed D=192 q=128");
+static_assert(L1Fits(kL1ProdD256Q96) && kL1ProdD256Q96.total == 199168U,
+              "L1 budget table, production transposed D=256 q=96");
+static_assert(L1Fits(kL1ProdD512Q64) && kL1ProdD512Q64.total == 330240U,
+              "L1 budget table, production transposed D=512 q=64");
+static_assert(L1Fits(kL1ProdD128Q96Kv256) && kL1ProdD128Q96Kv256.total == 224768U,
+              "L1 budget table, production transposed D=128 q=96 kv=256");
+
+// Transposed production QK is A = K (kvTile x dqkPad, zN) and B = Q
+// (dqkPad x qRows, nZ); PV keeps A = P (qRows x kvTile, zN) and B = V
+// (kvTile x dvPad, nZ). L0C holds QK qRows*kvTile fp32 and PV qRows*dvPad fp32
+// (the two-pass deferred scheme would require their sum <= L0C, see 10.11).
+static_assert(ZnBytes(kProdKvTile, 128U) <= L0A_CAPACITY && NzBytes(128U, 128U) <= L0B_CAPACITY,
+              "L0 transposed QK, D=128 q=128 kv=128");
+static_assert(ZnBytes(kProdKvTile, 192U) <= L0A_CAPACITY && NzBytes(192U, 128U) <= L0B_CAPACITY,
+              "L0 transposed QK, D=192 q=128 kv=128");
+static_assert(ZnBytes(kProdKvTile, 256U) <= L0A_CAPACITY && NzBytes(256U, 96U) <= L0B_CAPACITY,
+              "L0 transposed QK, D=256 q=96 kv=128");
+static_assert(ZnBytes(kProdKvTile, 512U) <= L0A_CAPACITY && NzBytes(512U, 64U) <= L0B_CAPACITY,
+              "L0 transposed QK, D=512 q=64 kv=128 (A=K Zn=65536 at capacity)");
+static_assert(ZnBytes(kProdKvTile256, 128U) <= L0A_CAPACITY && NzBytes(128U, 96U) <= L0B_CAPACITY,
+              "L0 transposed QK, D=128 q=96 kv=256");
+static_assert(ZnBytes(128U, kProdKvTile256) <= L0A_CAPACITY && NzBytes(kProdKvTile256, 128U) <= L0B_CAPACITY,
+              "L0 PV, D=128 kv=256");
+static_assert(ZnBytes(128U, kProdKvTile) <= L0A_CAPACITY && NzBytes(kProdKvTile, 128U) <= L0B_CAPACITY,
+              "L0 PV, D=128 q=128 kv=128");
+static_assert(128U * kProdKvTile * sizeof(float) <= L0C_CAPACITY && 128U * 128U * sizeof(float) <= L0C_CAPACITY,
+              "L0C, D=128 q=128 kv=128");
+static_assert(128U * kProdKvTile * sizeof(float) <= L0C_CAPACITY && 128U * 192U * sizeof(float) <= L0C_CAPACITY,
+              "L0C, D=192 q=128 kv=128");
+static_assert(96U * kProdKvTile * sizeof(float) <= L0C_CAPACITY && 96U * 256U * sizeof(float) <= L0C_CAPACITY,
+              "L0C, D=256 q=96 kv=128");
+static_assert(64U * kProdKvTile * sizeof(float) <= L0C_CAPACITY && 64U * 512U * sizeof(float) <= L0C_CAPACITY,
+              "L0C, D=512 q=64 kv=128");
+static_assert(96U * kProdKvTile256 * sizeof(float) <= L0C_CAPACITY && 96U * 128U * sizeof(float) <= L0C_CAPACITY,
+              "L0C, D=128 q=96 kv=256");
+
+// P-scale halves must stay inside one P stage for kvGroups = 4 and 8.
+static_assert(PScaleHalvesFit(128U, kProdKvTile, P_L1_BUF_NUM), "P-scale halves, q=128 kv=128");
+static_assert(PScaleHalvesFit(96U, kProdKvTile, P_L1_BUF_NUM), "P-scale halves, q=96 kv=128");
+static_assert(PScaleHalvesFit(64U, kProdKvTile, P_L1_BUF_NUM), "P-scale halves, q=64 kv=128");
+static_assert(PScaleHalvesFit(32U, kProdKvTile, P_L1_BUF_NUM), "P-scale halves, q=32 kv=128");
+static_assert(PScaleHalvesFit(96U, kProdKvTile256, P_L1_BUF_NUM), "P-scale halves, q=96 kv=256");
+static_assert(PScaleHalvesFit(64U, kProdKvTile256, P_L1_BUF_NUM), "P-scale halves, q=64 kv=256");
+static_assert(PScaleHalvesFit(32U, kProdKvTile256, P_L1_BUF_NUM), "P-scale halves, q=32 kv=256");
+static_assert(2U * PScaleHalfBytes(96U, 128U) == 384U, "P-scale half bytes, q=96 kv=128");
+static_assert(2U * PScaleHalfBytes(96U, 256U) == 768U, "P-scale half bytes, q=96 kv=256");
+static_assert(ScaleTileBytesA(48U, 8U) == 384U, "P-scale tile bytes, subRows=48 kvGroups=8");
+static_assert(ScaleTileBytesA(48U, 4U) == 192U, "P-scale tile bytes, subRows=48 kvGroups=4");
+static_assert(48U % 16U == 0U && 8U % 8U == 0U, "subRows=48 fused VF row/fractal alignment");
+static_assert(96U / 2U == 48U, "qRows=96 maps to subRows=48");
 
 } // namespace fa950_mx_plan
 

@@ -46,6 +46,14 @@ class BlockPvMatmulMx {
           dvPad_(dvPad), kvGroups_(kvTile / FaMx::GROUP_SIZE)
     {}
 
+    // Production transposed-plan overload (design doc 10.11 P1-1).
+    __aicore__ inline BlockPvMatmulMx(Catlass::Arch::Resource<ArchTag>& resource, const fa950_mx_plan::L1Plan& l1Plan,
+                                      const fa950_mx_plan::UbPlanTransposed& ubPlan, uint32_t qRows, uint32_t kvTile,
+                                      uint32_t dvPad)
+        : resource_(resource), l1Plan_(l1Plan), ubPlan_{ubPlan.s, ubPlan.oTmp}, qRows_(qRows), kvTile_(kvTile),
+          dvPad_(dvPad), kvGroups_(kvTile / FaMx::GROUP_SIZE)
+    {}
+
     // One KV tile.
     //
     // pFlag is the L1P P buffer hand-over and oFlag the O tmp UB hand-over;

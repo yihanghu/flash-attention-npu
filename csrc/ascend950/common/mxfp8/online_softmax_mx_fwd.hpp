@@ -100,27 +100,47 @@ struct MxStoreTarget {
 
 // ─── register-based (__simd_vf__) kernels ───────────────────────────────────
 //
-// The native MX forward path always uses kvTile = 128 (2 x 64 fp32 lanes),
-// subRows in {16, 32, 64} and kvGroups = 4. The constructor asserts these, so
-// the VF bodies below can keep the geometry fixed.
+// The production transposed path supports kvTile in {128, 256}, i.e.
+// kvGroups = kvTile / 32 in {4, 8}, and subRows in {16, 32, 48, 64}. The
+// constructor asserts these; the VF bodies below are parameterized by
+// kvTile / kvGroups (and the fused VF by a compile-time group count).
 
-// Scratch layout inside the unused reduction scratch slice (redTmp). All
-// offsets are 32 B aligned; the largest consumer (P staging) needs 2048 B.
-constexpr uint32_t kMxScratchPGather = 0U;        // 256 B uint8 gather pattern
-constexpr uint32_t kMxScratchScaleGather = 256U;  // 256 B uint8 gather pattern
-constexpr uint32_t kMxScratchGroupAmax = 512U;    // 4 x 64 fp32 group amax
-constexpr uint32_t kMxScratchTempScale = 1536U;   // 4 x 64 uint8 E8M0 bytes
-constexpr uint32_t kMxScratchRecip = 1792U;       // legacy row-major reciprocal slot (unused by fused)
-constexpr uint32_t kMxScratchTempP = 2816U;       // per-group packed P blocks
-constexpr uint32_t kMxScratchTempPStride = 2048U; // per-group tempP stride (64 rows * 32 kv)
-constexpr uint32_t kMxScratchBytes = 2816U + 4U * 2048U;
+// Scratch layout inside the production reduction scratch slice (redTmp). All
+// offsets are 32 B aligned. The layout is shared by kvGroups = 4 and 8:
+// per-group tempP is a single 2048 B slot reused group by group, and the
+// kvGroups = 8 P-scale gather uses four per-fractal 256 B patterns.
+constexpr uint32_t kMxScratchPGather = 0U;         // 256 B uint8 P gather pattern
+constexpr uint32_t kMxScratchScaleGather = 256U;   // 256 B uint8 g4 P-scale gather pattern
+constexpr uint32_t kMxScratchGroupAmax = 512U;     // 8 x 64 fp32 group amax (2048 B)
+constexpr uint32_t kMxScratchTempScale = 2560U;    // 8 x 64 uint8 E8M0 bytes (512 B)
+constexpr uint32_t kMxScratchTempP = 3072U;        // single per-group packed P slot (2048 B, g8)
+constexpr uint32_t kMxScratchTempP4 = 2816U;       // four packed P slots for fused g4 (8192 B)
+constexpr uint32_t kMxScratchScaleGather8 = 8192U; // 4 x 256 B uint8 g8 per-fractal patterns
+constexpr uint32_t kMxScratchBytes = 11008U;
+static_assert(kMxScratchGroupAmax + 8U * 64U * sizeof(float) <= kMxScratchTempScale,
+              "mx scratch: 8-group amax area must not overlap tempScale");
+static_assert(kMxScratchTempScale + 4U * 64U <= kMxScratchTempP4,
+              "mx scratch: g4 tempScale area must not overlap g4 tempP");
+static_assert(kMxScratchTempP + 2048U <= kMxScratchScaleGather8,
+              "mx scratch: reusable g8 tempP slot must not overlap g8 gather patterns");
+static_assert(kMxScratchScaleGather8 + 4U * 256U <= kMxScratchBytes,
+              "mx scratch: four g8 P-scale gather patterns must fit redTmp");
+// The fused g4 fast path keeps all four packed groups alive at once so it only
+// needs one store->load barrier before the gathers (same shape as the pre-P1-2
+// path). Its 4 x 2048 B span overlays the g8-only gather-pattern region; a g4
+// kernel never reads those patterns.
+static_assert(kMxScratchTempP4 == kMxScratchTempScale + 4U * 64U, "mx scratch: g4 tempP starts after g4 tempScale");
+static_assert(kMxScratchTempP4 + 4U * 2048U == kMxScratchBytes,
+              "mx scratch: four g4 packed P slots must end exactly at redTmp end");
 
-// Build the two byte-gather patterns once per launch:
-//   pGather:      output byte q = 4*p+t reads tempP[(p&7)*32 + (p>>3)*4 + t],
-//                 turning the vsstb-packed [rowBlock][j][rowIn8][kin] layout
-//                 into contiguous [row][32 kv] rows.
-//   scaleGather:  output byte q = 4*p+t maps the per-group [g][row] scale
-//                 bytes into the A-side zZ fractal byte order.
+// Build the byte-gather patterns once per launch:
+//   pGather:       output byte q = 4*p+t reads tempP[(p&7)*32 + (p>>3)*4 + t],
+//                  turning the vsstb-packed [rowBlock][j][rowIn8][kin] layout
+//                  into contiguous [row][32 kv] rows.
+//   scaleGather:   output byte q = 4*p+t maps the per-group [g][row] scale
+//                  bytes into the A-side zZ fractal byte order (g4, 256 B).
+//   scaleGather8:  four per-fractal patterns for g8; each produces the first
+//                  64 bytes (one half of a 128 B zZ fractal) per gather call.
 __simd_vf__ inline void MxInitPatternsVf(__ubuf__ uint8_t* scratch)
 {
     using namespace AscendC::MicroAPI;
@@ -188,14 +208,42 @@ __simd_vf__ inline void MxInitPatternsVf(__ubuf__ uint8_t* scratch)
     Or(sPacked, sPacked, c1, full);
     Or(sPacked, sPacked, c65, full);
     StoreAlign<uint8_t>(scratch + kMxScratchScaleGather, (RegTensor<uint8_t>&)sPacked, fullB8);
+
+    // kvGroups = 8 patterns: C = ((p>>3)&1)*128 + (p&7)*2 + f*16; bytes
+    // [C, C+64, C+1, C+65]. Only the first 64 output bytes (p < 16) are used
+    // by the per-fractal, per-half gather below.
+    RegTensor<uint32_t> g8Base;
+    RegTensor<uint32_t> g8Bit0;
+    RegTensor<uint32_t> g8Lo;
+    ShiftRights(g8Bit0, p, static_cast<int16_t>(3), full);
+    And(g8Bit0, g8Bit0, mask1, full);
+    ShiftLefts(g8Bit0, g8Bit0, static_cast<int16_t>(7), full);
+    And(g8Lo, p, mask7, full);
+    ShiftLefts(g8Lo, g8Lo, static_cast<int16_t>(1), full);
+    Add(g8Base, g8Bit0, g8Lo, full);
+    for (uint32_t f = 0U; f < 4U; ++f) {
+        RegTensor<uint32_t> cF, fc64, fc1, fc65, fPacked;
+        Adds(cF, g8Base, static_cast<uint32_t>(f * 16U), full);
+        Adds(fc64, cF, static_cast<uint32_t>(64U), full);
+        Adds(fc1, cF, static_cast<uint32_t>(1U), full);
+        Adds(fc65, cF, static_cast<uint32_t>(65U), full);
+        ShiftLefts(fc64, fc64, static_cast<int16_t>(8), full);
+        ShiftLefts(fc1, fc1, static_cast<int16_t>(16), full);
+        ShiftLefts(fc65, fc65, static_cast<int16_t>(24), full);
+        Or(fPacked, cF, fc64, full);
+        Or(fPacked, fPacked, fc1, full);
+        Or(fPacked, fPacked, fc65, full);
+        StoreAlign<uint8_t>(scratch + kMxScratchScaleGather8 + f * 256U, (RegTensor<uint8_t>&)fPacked, fullB8);
+    }
 }
 
 // Transposed online softmax: one vector lane owns one query row, and S is
-// kv-major [kvTile=128][subRows]. Pass 1 applies scale -> softcap -> mask and
-// keeps the running max per lane; Pass 2 computes p = exp(s - m_new) per group
-// of 32 kv positions and its per-row sum and group amax. The arithmetic order
-// matches the row-major gate path; only the reduction tree changed from
-// per-row Reduce to a sequential lane-wise loop over 128 kv positions.
+// kv-major [kvTile][subRows] with kvTile in {128, 256}. Pass 1 applies
+// scale -> softcap -> mask and keeps the running max per lane; Pass 2 computes
+// p = exp(s - m_new) per group of 32 kv positions and its per-row sum and
+// group amax. The arithmetic order matches the row-major gate path; only the
+// reduction tree changed from per-row Reduce to a sequential lane-wise loop
+// over kvTile kv positions.
 //
 // kMaskMode: 0 = whole tile visible for every active row, 1 = causal
 // (window-left unlimited, window-right 0), 2 = general length/window mask.
@@ -210,7 +258,7 @@ __simd_vf__ inline void MxSoftmaxVf(__ubuf__ float* sStage, __ubuf__ float* rowM
                                     __ubuf__ float* alphaUb, __ubuf__ uint8_t* scratch, uint32_t absRowBase,
                                     uint32_t kvColStart, int32_t qLen, int32_t kvLen, int32_t windowLeft,
                                     int32_t windowRight, float scale, float softcap, uint32_t subRows,
-                                    uint32_t activeRows, uint32_t rowsPerHead = 0U)
+                                    uint32_t activeRows, uint32_t kvTile, uint32_t kvGroups, uint32_t rowsPerHead = 0U)
 {
     using namespace AscendC::MicroAPI;
     if (activeRows == 0U) {
@@ -313,7 +361,7 @@ __simd_vf__ inline void MxSoftmaxVf(__ubuf__ float* sStage, __ubuf__ float* rowM
         StoreAlign(sRow_, sv_, mSub);                                                                                  \
         Max(ACC, ACC, sv_, full);                                                                                      \
     } while (0)
-    for (uint32_t kb = 0U; kb < 128U; kb += 8U) {
+    for (uint32_t kb = 0U; kb < kvTile; kb += 8U) {
         MX_P1_STEP(0U, t0);
         MX_P1_STEP(1U, t1);
         MX_P1_STEP(2U, t2);
@@ -366,7 +414,7 @@ __simd_vf__ inline void MxSoftmaxVf(__ubuf__ float* sStage, __ubuf__ float* rowM
         Add(SUMACC, SUMACC, pv_, full);                                                                                \
         Max(GACC, GACC, pv_, full);                                                                                    \
     } while (0)
-    for (uint32_t g = 0U; g < 4U; ++g) {
+    for (uint32_t g = 0U; g < kvGroups; ++g) {
         RegTensor<float> gm0, gm1, gm2, gm3, gm4, gm5, gm6, gm7;
         Duplicate(gm0, 0.0f, full);
         Duplicate(gm1, 0.0f, full);
@@ -418,16 +466,19 @@ __simd_vf__ inline void MxSoftmaxVf(__ubuf__ float* sStage, __ubuf__ float* rowM
 
 // Transposed dynamic per-32 E8M0 quantization of p = exp(s - m_new).
 //
-// Each group g owns 32 kv positions for all subRows rows. The group amax is
-// already in scratch from MxSoftmaxVf; Phase B computes the scale byte and
-// reciprocal per lane (row) exactly like the gate row-major quantizer, writing the
-// raw scale bytes to tempScale[g][row] (packed 4 bytes per 32-bit lane). Phase
-// C multiplies the four kv rows of each 4-column slice, RNE-casts to E4M3FN
-// into byte lanes ZERO..THREE, ORs them into one 256 B register and scatters
-// via vsstb into tempP. A byte Gather then turns tempP into the L1P zN block
-// layout p_[g][row][32] while a second Gather places the scale bytes in zZ.
+// Each group g owns 32 kv positions for all subRows rows (kvGroups in {4, 8}).
+// The group amax is already in scratch from MxSoftmaxVf; Phase B computes the
+// scale byte and reciprocal per lane (row) exactly like the gate row-major
+// quantizer, writing the raw scale bytes to tempScale[g][row] (packed 4 bytes
+// per 32-bit lane). Phase C multiplies the four kv rows of each 4-column
+// slice, RNE-casts to E4M3FN into byte lanes ZERO..THREE, ORs them into one
+// 256 B register and scatters via vsstb into the single per-group tempP slot.
+// A byte Gather then turns tempP into the L1P zN block layout p_[g][row][32],
+// reusing tempP for the next group after the VEC_LOAD -> VEC_STORE barrier.
+// The scale bytes are gathered into zZ: one gather for kvGroups = 4, or four
+// per-fractal gathers (two 64 B halves each) for kvGroups = 8.
 __simd_vf__ inline void MxQuantizeVf(__ubuf__ float* sStage, __ubuf__ uint8_t* p, __ubuf__ uint8_t* pScale,
-                                     __ubuf__ uint8_t* scratch, uint32_t subRows)
+                                     __ubuf__ uint8_t* scratch, uint32_t subRows, uint32_t kvGroups)
 {
     using namespace AscendC::MicroAPI;
     constexpr static CastTrait castTraitZero = {
@@ -471,7 +522,7 @@ __simd_vf__ inline void MxQuantizeVf(__ubuf__ float* sStage, __ubuf__ uint8_t* p
     Duplicate(zeroI, static_cast<int32_t>(0), full);
     Duplicate(c127, static_cast<int32_t>(127), full);
 
-    for (uint32_t g = 0U; g < 4U; ++g) {
+    for (uint32_t g = 0U; g < kvGroups; ++g) {
         // Phase B: group exponent / scale byte / reciprocal per lane.
         RegTensor<float> amaxReg;
         LoadAlign(amaxReg, groupAmax + g * 64U);
@@ -540,19 +591,38 @@ __simd_vf__ inline void MxQuantizeVf(__ubuf__ float* sStage, __ubuf__ uint8_t* p
             Gather(out, src, pIndex);
             StoreAlign<uint8_t>(p + g * subRows * 32U + b * 256U, out, fullB8);
         }
-        LocalMemBar<MemType::VEC_LOAD, MemType::VEC_STORE>();
+        if (g + 1U < kvGroups) {
+            LocalMemBar<MemType::VEC_LOAD, MemType::VEC_STORE>();
+        }
     }
 
     LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
-    RegTensor<uint8_t> scaleIndex;
-    RegTensor<uint8_t> scaleSrc;
-    RegTensor<uint8_t> scaleOut;
-    LoadAlign(scaleSrc, tempScale);
-    LoadAlign(scaleIndex, scratch + kMxScratchScaleGather);
-    Gather(scaleOut, scaleSrc, scaleIndex);
-    uint32_t scaleBytes = subRows * 4U;
-    MaskReg mScale = UpdateMask<uint8_t>(scaleBytes);
-    StoreAlign<uint8_t>(pScale, scaleOut, mScale);
+    if (kvGroups == 4U) {
+        RegTensor<uint8_t> scaleIndex;
+        RegTensor<uint8_t> scaleSrc;
+        RegTensor<uint8_t> scaleOut;
+        LoadAlign(scaleSrc, tempScale);
+        LoadAlign(scaleIndex, scratch + kMxScratchScaleGather);
+        Gather(scaleOut, scaleSrc, scaleIndex);
+        uint32_t scaleBytes = subRows * 4U;
+        MaskReg mScale = UpdateMask<uint8_t>(scaleBytes);
+        StoreAlign<uint8_t>(pScale, scaleOut, mScale);
+    } else {
+        const uint32_t fractals = (subRows + 15U) / 16U;
+        uint32_t halfBytes = 64U;
+        MaskReg mHalf = UpdateMask<uint8_t>(halfBytes);
+        for (uint32_t f = 0U; f < fractals; ++f) {
+            for (uint32_t h = 0U; h < 2U; ++h) {
+                RegTensor<uint8_t> scaleIndex;
+                RegTensor<uint8_t> scaleSrc;
+                RegTensor<uint8_t> scaleOut;
+                LoadAlign(scaleSrc, tempScale + h * 256U);
+                LoadAlign(scaleIndex, scratch + kMxScratchScaleGather8 + f * 256U);
+                Gather(scaleOut, scaleSrc, scaleIndex);
+                StoreAlign<uint8_t>(pScale + f * 128U + h * 64U, scaleOut, mHalf);
+            }
+        }
+    }
 }
 
 // Fused full-tile softmax + dynamic per-32 E8M0 quantization.
@@ -564,12 +634,18 @@ __simd_vf__ inline void MxQuantizeVf(__ubuf__ float* sStage, __ubuf__ uint8_t* p
 // exp(groupMax*scale - newMax), and Pass 2 computes p = exp(s*scale - newMax)
 // directly into the FP8 E4M3FN zN staging while accumulating the row sum.
 // This removes the S store/reload round trip and the separate quantize pass.
-template <uint32_t kSubRows>
+//
+// kKvGroups is the number of 32-wide KV groups (4 for kvTile=128, 8 for 256).
+// The packing tempP is a single 2048 B slot reused group by group; the
+// VEC_STORE -> VEC_LOAD / VEC_LOAD -> VEC_STORE barriers order its reuse.
+template <uint32_t kSubRows, uint32_t kKvGroups>
 __simd_vf__ inline void MxSoftmaxQuantFusedFullVf(__ubuf__ float* sStage, __ubuf__ float* rowMax,
                                                   __ubuf__ float* rowSum, __ubuf__ float* alphaUb, __ubuf__ uint8_t* p,
                                                   __ubuf__ uint8_t* pScale, __ubuf__ uint8_t* scratch, float scale,
                                                   uint32_t activeRows)
 {
+    static_assert(kSubRows % 16U == 0U, "fused VF subRows must be a multiple of 16");
+    static_assert(kKvGroups == 4U || kKvGroups == 8U, "fused VF supports kvGroups 4 or 8");
     using namespace AscendC::MicroAPI;
     constexpr static CastTrait castTraitZero = {
         RegLayout::ZERO,
@@ -604,19 +680,13 @@ __simd_vf__ inline void MxSoftmaxQuantFusedFullVf(__ubuf__ float* sStage, __ubuf
     (void)mSub;
     __ubuf__ float* groupAmax = reinterpret_cast<__ubuf__ float*>(scratch + kMxScratchGroupAmax);
     __ubuf__ uint8_t* tempScale = scratch + kMxScratchTempScale;
-    __ubuf__ uint8_t* tempPBase = scratch + kMxScratchTempP;
+    constexpr uint32_t kTempPStride = kKvGroups == 4U ? 2048U : 0U;
+    __ubuf__ uint8_t* tempPBase = scratch + (kKvGroups == 4U ? kMxScratchTempP4 : kMxScratchTempP);
 
     constexpr float kNegInf = -std::numeric_limits<float>::max();
     RegTensor<float> tileMax;
     Duplicate(tileMax, kNegInf, full);
-#define MX_FUSED_GM_STEP(KOFF, ACC)                                                                                    \
-    do {                                                                                                               \
-        const uint32_t k_ = g * 32U + kb + (KOFF);                                                                     \
-        RegTensor<float> sv_;                                                                                          \
-        LoadAlign(sv_, sStage + k_ * kSubRows);                                                                        \
-        Max(ACC, ACC, sv_, full);                                                                                      \
-    } while (0)
-    for (uint32_t g = 0U; g < 4U; ++g) {
+    for (uint32_t g = 0U; g < kKvGroups; ++g) {
         RegTensor<float> t0, t1, t2, t3, t4, t5, t6, t7;
         Duplicate(t0, kNegInf, full);
         Duplicate(t1, kNegInf, full);
@@ -657,14 +727,19 @@ __simd_vf__ inline void MxSoftmaxQuantFusedFullVf(__ubuf__ float* sStage, __ubuf
         StoreAlign(groupAmax + g * 64U, t0, full);
         Max(tileMax, tileMax, t0, full);
     }
-#undef MX_FUSED_GM_STEP
     LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
 
     RegTensor<float> oldMax;
     RegTensor<float> newMaxReg;
     RegTensor<float> alphaReg;
+    RegTensor<float> zeroF;
     LoadAlign(oldMax, rowMax);
     Max(newMaxReg, oldMax, tileMax, mActive);
+    // Padded lanes in a partial sub-core (activeRows < kSubRows) are not
+    // masked in the fused full-tile path; keep their running max finite so
+    // the per-group exp below cannot produce NaN.
+    Duplicate(zeroF, 0.0f, full);
+    Select(newMaxReg, newMaxReg, zeroF, mActive);
     ExpSub(alphaReg, oldMax, newMaxReg, mActive);
     StoreAlign(rowMax, newMaxReg, mActive);
     StoreAlign(alphaUb, alphaReg, mActive);
@@ -678,7 +753,11 @@ __simd_vf__ inline void MxSoftmaxQuantFusedFullVf(__ubuf__ float* sStage, __ubuf
     Duplicate(sum5, 0.0f, full);
     Duplicate(sum6, 0.0f, full);
     Duplicate(sum7, 0.0f, full);
-    for (uint32_t g = 0U; g < 4U; ++g) {
+
+    RegTensor<uint8_t> pIndex;
+    LoadAlign(pIndex, scratch + kMxScratchPGather);
+    constexpr uint32_t kBlocks = kSubRows / 8U;
+    for (uint32_t g = 0U; g < kKvGroups; ++g) {
         RegTensor<float> recipVec;
         {
             RegTensor<float> amaxReg;
@@ -712,6 +791,9 @@ __simd_vf__ inline void MxSoftmaxQuantFusedFullVf(__ubuf__ float* sStage, __ubuf
             Maxs(expI, expI, -127, full);
             Mins(expI, expI, 127, full);
             Select(expI, expI, zeroI, posMask);
+            // Padded / inactive lanes carry no live probability; pin their
+            // E8M0 scale byte to 127 (E8M0_ONE) like the masked general path.
+            Select(expI, expI, zeroI, mActive);
             RegTensor<int32_t> byteI;
             Adds(byteI, expI, 127, full);
             StoreAlign<uint8_t, StoreDist::DIST_PACK4_B32>(tempScale + g * 64U, (RegTensor<uint8_t>&)byteI, fullB8);
@@ -721,7 +803,7 @@ __simd_vf__ inline void MxSoftmaxQuantFusedFullVf(__ubuf__ float* sStage, __ubuf
             ShiftLefts(recipU, (RegTensor<uint32_t>&)recipI, static_cast<int16_t>(23), full);
             recipVec = (RegTensor<float>&)recipU;
         }
-        __ubuf__ uint8_t* tempP = tempPBase + g * kMxScratchTempPStride;
+        __ubuf__ uint8_t* tempP = tempPBase + g * kTempPStride;
         for (uint32_t j = 0U; j < 8U; j += 2U) {
             const uint32_t base0 = (g * 32U + j * 4U) * kSubRows;
             const uint32_t base1 = base0 + 4U * kSubRows;
@@ -786,6 +868,32 @@ __simd_vf__ inline void MxSoftmaxQuantFusedFullVf(__ubuf__ float* sStage, __ubuf
             StoreAlign<uint8_t, DataCopyMode::DATA_BLOCK_COPY>(tempP + (j + 1U) * 32U, (RegTensor<uint8_t>&)qPack1, 8U,
                                                                fullB8);
         }
+        if constexpr (kKvGroups != 4U) {
+            LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
+            for (uint32_t b = 0U; b < kBlocks; ++b) {
+                RegTensor<uint8_t> src;
+                RegTensor<uint8_t> out;
+                LoadAlign(src, tempP + b * 256U);
+                Gather(out, src, pIndex);
+                StoreAlign<uint8_t>(p + g * kSubRows * 32U + b * 256U, out, fullB8);
+            }
+            if (g + 1U < kKvGroups) {
+                LocalMemBar<MemType::VEC_LOAD, MemType::VEC_STORE>();
+            }
+        }
+    }
+    if constexpr (kKvGroups == 4U) {
+        LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
+        for (uint32_t g = 0U; g < kKvGroups; ++g) {
+            __ubuf__ uint8_t* tempP = tempPBase + g * kTempPStride;
+            for (uint32_t b = 0U; b < kBlocks; ++b) {
+                RegTensor<uint8_t> src;
+                RegTensor<uint8_t> out;
+                LoadAlign(src, tempP + b * 256U);
+                Gather(out, src, pIndex);
+                StoreAlign<uint8_t>(p + g * kSubRows * 32U + b * 256U, out, fullB8);
+            }
+        }
     }
 
     Add(sum0, sum0, sum1, full);
@@ -806,29 +914,58 @@ __simd_vf__ inline void MxSoftmaxQuantFusedFullVf(__ubuf__ float* sStage, __ubuf
     Add(newSumReg, newSumReg, sumVec, mActive);
     StoreAlign(rowSum, newSumReg, mActive);
 
-    RegTensor<uint8_t> pIndex;
-    LoadAlign(pIndex, scratch + kMxScratchPGather);
-    const uint32_t blocks = kSubRows / 8U;
-    for (uint32_t g = 0U; g < 4U; ++g) {
-        __ubuf__ uint8_t* tempP = tempPBase + g * kMxScratchTempPStride;
-        for (uint32_t b = 0U; b < blocks; ++b) {
-            RegTensor<uint8_t> src;
-            RegTensor<uint8_t> out;
-            LoadAlign(src, tempP + b * 256U);
-            Gather(out, src, pIndex);
-            StoreAlign<uint8_t>(p + g * kSubRows * 32U + b * 256U, out, fullB8);
+    if constexpr (kKvGroups == 4U) {
+        RegTensor<uint8_t> scaleIndex;
+        RegTensor<uint8_t> scaleSrc;
+        RegTensor<uint8_t> scaleOut;
+        LoadAlign(scaleSrc, tempScale);
+        LoadAlign(scaleIndex, scratch + kMxScratchScaleGather);
+        Gather(scaleOut, scaleSrc, scaleIndex);
+        uint32_t scaleBytes = kSubRows * 4U;
+        MaskReg mScale = UpdateMask<uint8_t>(scaleBytes);
+        StoreAlign<uint8_t>(pScale, scaleOut, mScale);
+    } else {
+        constexpr uint32_t kFractals = (kSubRows + 15U) / 16U;
+        uint32_t halfBytes = 64U;
+        MaskReg mHalf = UpdateMask<uint8_t>(halfBytes);
+        for (uint32_t f = 0U; f < kFractals; ++f) {
+            for (uint32_t h = 0U; h < 2U; ++h) {
+                RegTensor<uint8_t> scaleIndex;
+                RegTensor<uint8_t> scaleSrc;
+                RegTensor<uint8_t> scaleOut;
+                LoadAlign(scaleSrc, tempScale + h * 256U);
+                LoadAlign(scaleIndex, scratch + kMxScratchScaleGather8 + f * 256U);
+                Gather(scaleOut, scaleSrc, scaleIndex);
+                StoreAlign<uint8_t>(pScale + f * 128U + h * 64U, scaleOut, mHalf);
+            }
         }
     }
+}
 
-    RegTensor<uint8_t> scaleIndex;
-    RegTensor<uint8_t> scaleSrc;
-    RegTensor<uint8_t> scaleOut;
-    LoadAlign(scaleSrc, tempScale);
-    LoadAlign(scaleIndex, scratch + kMxScratchScaleGather);
-    Gather(scaleOut, scaleSrc, scaleIndex);
-    uint32_t scaleBytes = kSubRows * 4U;
-    MaskReg mScale = UpdateMask<uint8_t>(scaleBytes);
-    StoreAlign<uint8_t>(pScale, scaleOut, mScale);
+// A sub-core with no live query rows in this task still has to hand the AIC
+// a well-formed P tile: P data zero, P-scale bytes E8M0_ONE (127). Its Softmax
+// / Quantize work is skipped, so seed the two staging buffers once per task
+// and keep the fill across every KV tile.
+__simd_vf__ inline void MxFillEmptySubcoreVf(__ubuf__ uint8_t* p, __ubuf__ uint8_t* pScale, uint32_t subRows,
+                                             uint32_t kvTile, uint32_t kvGroups)
+{
+    using namespace AscendC::MicroAPI;
+    MaskReg full = CreateMask<float, MaskPattern::ALL>();
+    MaskReg fullB8 = CreateMask<uint8_t, MaskPattern::ALL>();
+    RegTensor<int32_t> zeroI;
+    RegTensor<int32_t> oneI;
+    Duplicate(zeroI, static_cast<int32_t>(0), full);
+    Duplicate(oneI, static_cast<int32_t>(0x7F7F7F7F), full);
+    const uint32_t pBytes = subRows * kvTile;
+    for (uint32_t off = 0U; off < pBytes; off += 256U) {
+        StoreAlign<uint8_t>(p + off, (RegTensor<uint8_t>&)zeroI, fullB8);
+    }
+    const uint32_t scaleBytes = subRows * kvGroups;
+    for (uint32_t off = 0U; off < scaleBytes; off += 256U) {
+        uint32_t rem = (scaleBytes - off) < 256U ? (scaleBytes - off) : 256U;
+        MaskReg m = UpdateMask<uint8_t>(rem);
+        StoreAlign<uint8_t>(pScale + off, (RegTensor<uint8_t>&)oneI, m);
+    }
 }
 
 // Per-task online state reset.
@@ -1076,7 +1213,7 @@ class BlockOnlineSoftmaxMxFwd {
 
     __aicore__ inline BlockOnlineSoftmaxMxFwd(Catlass::Arch::Resource<ArchTag>& resource,
                                               const fa950_mx_plan::L1Plan& l1Plan,
-                                              const fa950_mx_plan::UbPlanStaged& ubPlan, uint32_t qRows,
+                                              const fa950_mx_plan::UbPlanTransposed& ubPlan, uint32_t qRows,
                                               uint32_t kvTile, uint32_t dvPad, uint32_t dv, float scaleValue,
                                               float softcapValue, int32_t windowLeft, int32_t windowRight)
         : resource_(resource), l1Plan_(l1Plan), ubPlan_(ubPlan), qRows_(qRows), kvTile_(kvTile), dvPad_(dvPad), dv_(dv),
@@ -1086,22 +1223,31 @@ class BlockOnlineSoftmaxMxFwd {
     {
         ASCENDC_ASSERT((qRows_ % (2U * kChunkRows) == 0U),
                        { KERNEL_LOG(KERNEL_ERROR, "qRows must be a multiple of 16"); });
-        ASCENDC_ASSERT((kvTile_ == 128U && kvGroups_ == 4U),
-                       { KERNEL_LOG(KERNEL_ERROR, "native MX forward hot path requires kvTile = 128"); });
+        ASCENDC_ASSERT((kvTile_ == 128U || kvTile_ == 256U),
+                       { KERNEL_LOG(KERNEL_ERROR, "native MX forward hot path requires kvTile in {128, 256}"); });
+        ASCENDC_ASSERT((kvGroups_ == kvTile_ / FaMx::GROUP_SIZE && (kvGroups_ == 4U || kvGroups_ == 8U)),
+                       { KERNEL_LOG(KERNEL_ERROR, "kvGroups must follow kvTile / 32"); });
         ASCENDC_ASSERT((subRows_ % 16U == 0U), { KERNEL_LOG(KERNEL_ERROR, "subRows must be a multiple of 16"); });
         ASCENDC_ASSERT((dv_ >= 1U && dv_ <= dvPad_ && dvPad_ % 16U == 0U),
                        { KERNEL_LOG(KERNEL_ERROR, "dv must fit inside a 16-aligned dvPad"); });
+        ASCENDC_ASSERT((ubPlan_.alphaBytes == fa950_mx_plan::AlignUb(subRows_ * sizeof(float))),
+                       { KERNEL_LOG(KERNEL_ERROR, "alpha stage size must match subRows"); });
+        // The debug readback slice is appended after redTmp; production reserves
+        // none, and the scratch working set must always fit in redTmp.
+        ASCENDC_ASSERT((ubPlan_.redTmpBytes >= kMxScratchBytes),
+                       { KERNEL_LOG(KERNEL_ERROR, "redTmp must cover the MX scratch layout"); });
 
         sBase_ = resource_.ubBuf.template GetBufferByByte<float>(ubPlan_.s);
         oTmpBase_ = resource_.ubBuf.template GetBufferByByte<float>(ubPlan_.oTmp);
         oAcc_ = resource_.ubBuf.template GetBufferByByte<float>(ubPlan_.oAcc);
-        oOut_ = resource_.ubBuf.template GetBufferByByte<bfloat16_t>(ubPlan_.oOut);
+        // oOut aliases oTmp[0]: StoreBf16 runs after every tile's DrainPendingO,
+        // and its MTE3 store is ordered by kStoreEventId before ResetState of
+        // the next task can reuse the O staging / AIC can fixpipe the next tile.
+        oOut_ = resource_.ubBuf.template GetBufferByByte<bfloat16_t>(ubPlan_.oTmp);
         p_ = resource_.ubBuf.template GetBufferByByte<uint8_t>(ubPlan_.p);
         pScale_ = resource_.ubBuf.template GetBufferByByte<uint8_t>(ubPlan_.pScale);
         bcast_ = resource_.ubBuf.template GetBufferByByte<float>(ubPlan_.bcast);
         chunk_ = resource_.ubBuf.template GetBufferByByte<float>(ubPlan_.chunk);
-        quantAbs_ = resource_.ubBuf.template GetBufferByByte<float>(ubPlan_.quantAbs);
-        quantMul_ = resource_.ubBuf.template GetBufferByByte<float>(ubPlan_.quantMul);
         rowMax_ = resource_.ubBuf.template GetBufferByByte<float>(ubPlan_.rowMax);
         rowSum_ = resource_.ubBuf.template GetBufferByByte<float>(ubPlan_.rowSum);
         alpha_ = resource_.ubBuf.template GetBufferByByte<float>(ubPlan_.alpha);
@@ -1137,7 +1283,10 @@ class BlockOnlineSoftmaxMxFwd {
 
     // Per task: only the online state is reset. The cross-core flags are NOT
     // touched; the store event ensures the previous task's final MTE3 store has
-    // finished reading oAcc / chunk before they are overwritten.
+    // finished reading oOut (which aliases oTmp[0]) / oAcc / chunk before they
+    // are overwritten. This wait is unconditional, so empty-tile and all-masked
+    // tasks (StoreBf16 / StorePartialFp32 still issue the matching set) and
+    // FlashDecode partial stores all leave the event balanced.
     //
     // activeRows_ is the number of real query rows this sub-core owns in the
     // current task. It bounds every per-tile vector loop: decode / FlashDecode
@@ -1146,6 +1295,7 @@ class BlockOnlineSoftmaxMxFwd {
     __aicore__ inline void ResetState(uint32_t qRowStart, uint32_t qLen, uint32_t headFusion, uint32_t maxQSeqlen)
     {
         pendingO_ = false;
+        emptyFilled_ = false;
         headFusion_ = headFusion;
         rowsPerHead_ = (headFusion > 1U) ? maxQSeqlen : 0U;
         const uint32_t absRowBase = qRowStart + AscendC::GetSubBlockIdx() * subRows_;
@@ -1166,11 +1316,11 @@ class BlockOnlineSoftmaxMxFwd {
     // One KV tile.
     // Stage t's O accumulation is deferred to the next tile iteration so the
     // AIC PV fixpipe for tile t overlaps the vector work of tile t+1 instead
-    // of stalling the AIV. alpha(t) lives in a double-buffered slot inside the
-    // otherwise unused oOut staging area until it is consumed.
+    // of stalling the AIV. alpha(t) lives in its own double-buffered slice
+    // (ubPlan.alpha + oStage * alphaBytes) because oOut now aliases oTmp[0].
     __aicore__ inline __ubuf__ float* AlphaStagePtr(uint32_t oStage)
     {
-        return reinterpret_cast<__ubuf__ float*>(oOut_.GetPhyAddr()) + oStage * subRows_;
+        return reinterpret_cast<__ubuf__ float*>(alpha_.GetPhyAddr()) + oStage * subRows_;
     }
 
     __aicore__ inline void DrainPendingO()
@@ -1219,7 +1369,10 @@ class BlockOnlineSoftmaxMxFwd {
 
     // Final normalize, BF16 RNE cast and store into the caller's out / LSE
     // tensors. Rows past nrows are normalized in UB but never written, so the
-    // store can never run past the caller's buffers.
+    // store can never run past the caller's buffers. The caller must have
+    // drained every pending O accumulation first; the BF16 staging buffer
+    // aliases oTmp[0], and the trailing MTE3_V(kStoreEventId) set orders the
+    // MTE3 reads of oOut before the next task's ResetState can touch oTmp.
     //
     // A row that never saw a live KV column has l == 0 exactly (kRowMaxInit sits
     // far above kMaskValue, so exp(s - m) underflows to 0), keeps out = 0 and
@@ -1441,7 +1594,7 @@ class BlockOnlineSoftmaxMxFwd {
                     hi = kvLast;
                 }
             }
-            const int32_t colLast = colStart + 127;
+            const int32_t colLast = colStart + static_cast<int32_t>(kvTile_) - 1;
             if (lo <= colStart && hi >= colLast && colLast <= kvLast) {
                 maskMode = 0U;
             } else if (windowLeft_ < 0 && windowRight_ == 0) {
@@ -1452,18 +1605,36 @@ class BlockOnlineSoftmaxMxFwd {
         fusedDone_ = false;
         if (maskMode == 0U && activeRows_ > 0U && softcapValue_ <= 0.0f && scaleValue_ > 0.0f &&
             (rowsPerHead_ == 0U || rowsPerHead_ == static_cast<uint32_t>(qLen))) {
-            if (subRows_ == 64U) {
-                MxSoftmaxQuantFusedFullVf<64U>(
-                    sStagePtr, rowMaxPtr, rowSumPtr, alphaPtr, reinterpret_cast<__ubuf__ uint8_t*>(p_.GetPhyAddr()),
-                    reinterpret_cast<__ubuf__ uint8_t*>(pScale_.GetPhyAddr()), scratchPtr, scaleValue_, activeRows_);
-            } else if (subRows_ == 32U) {
-                MxSoftmaxQuantFusedFullVf<32U>(
-                    sStagePtr, rowMaxPtr, rowSumPtr, alphaPtr, reinterpret_cast<__ubuf__ uint8_t*>(p_.GetPhyAddr()),
-                    reinterpret_cast<__ubuf__ uint8_t*>(pScale_.GetPhyAddr()), scratchPtr, scaleValue_, activeRows_);
+            __ubuf__ uint8_t* pPtr = reinterpret_cast<__ubuf__ uint8_t*>(p_.GetPhyAddr());
+            __ubuf__ uint8_t* pScalePtr = reinterpret_cast<__ubuf__ uint8_t*>(pScale_.GetPhyAddr());
+            if (kvGroups_ == 4U) {
+                if (subRows_ == 64U) {
+                    MxSoftmaxQuantFusedFullVf<64U, 4U>(sStagePtr, rowMaxPtr, rowSumPtr, alphaPtr, pPtr, pScalePtr,
+                                                       scratchPtr, scaleValue_, activeRows_);
+                } else if (subRows_ == 48U) {
+                    MxSoftmaxQuantFusedFullVf<48U, 4U>(sStagePtr, rowMaxPtr, rowSumPtr, alphaPtr, pPtr, pScalePtr,
+                                                       scratchPtr, scaleValue_, activeRows_);
+                } else if (subRows_ == 32U) {
+                    MxSoftmaxQuantFusedFullVf<32U, 4U>(sStagePtr, rowMaxPtr, rowSumPtr, alphaPtr, pPtr, pScalePtr,
+                                                       scratchPtr, scaleValue_, activeRows_);
+                } else {
+                    MxSoftmaxQuantFusedFullVf<16U, 4U>(sStagePtr, rowMaxPtr, rowSumPtr, alphaPtr, pPtr, pScalePtr,
+                                                       scratchPtr, scaleValue_, activeRows_);
+                }
             } else {
-                MxSoftmaxQuantFusedFullVf<16U>(
-                    sStagePtr, rowMaxPtr, rowSumPtr, alphaPtr, reinterpret_cast<__ubuf__ uint8_t*>(p_.GetPhyAddr()),
-                    reinterpret_cast<__ubuf__ uint8_t*>(pScale_.GetPhyAddr()), scratchPtr, scaleValue_, activeRows_);
+                if (subRows_ == 64U) {
+                    MxSoftmaxQuantFusedFullVf<64U, 8U>(sStagePtr, rowMaxPtr, rowSumPtr, alphaPtr, pPtr, pScalePtr,
+                                                       scratchPtr, scaleValue_, activeRows_);
+                } else if (subRows_ == 48U) {
+                    MxSoftmaxQuantFusedFullVf<48U, 8U>(sStagePtr, rowMaxPtr, rowSumPtr, alphaPtr, pPtr, pScalePtr,
+                                                       scratchPtr, scaleValue_, activeRows_);
+                } else if (subRows_ == 32U) {
+                    MxSoftmaxQuantFusedFullVf<32U, 8U>(sStagePtr, rowMaxPtr, rowSumPtr, alphaPtr, pPtr, pScalePtr,
+                                                       scratchPtr, scaleValue_, activeRows_);
+                } else {
+                    MxSoftmaxQuantFusedFullVf<16U, 8U>(sStagePtr, rowMaxPtr, rowSumPtr, alphaPtr, pPtr, pScalePtr,
+                                                       scratchPtr, scaleValue_, activeRows_);
+                }
             }
             fusedDone_ = true;
             return;
@@ -1473,17 +1644,17 @@ class BlockOnlineSoftmaxMxFwd {
             case 0U:
                 MxSoftmaxVf<true, 0U>(sStagePtr, rowMaxPtr, rowSumPtr, alphaPtr, scratchPtr, absRowBase,
                                       task.kvColStart, qLen, kvLen, windowLeft_, windowRight_, scaleValue_,
-                                      softcapValue_, subRows_, activeRows_, rowsPerHead_);
+                                      softcapValue_, subRows_, activeRows_, kvTile_, kvGroups_, rowsPerHead_);
                 break;
             case 1U:
                 MxSoftmaxVf<true, 1U>(sStagePtr, rowMaxPtr, rowSumPtr, alphaPtr, scratchPtr, absRowBase,
                                       task.kvColStart, qLen, kvLen, windowLeft_, windowRight_, scaleValue_,
-                                      softcapValue_, subRows_, activeRows_, rowsPerHead_);
+                                      softcapValue_, subRows_, activeRows_, kvTile_, kvGroups_, rowsPerHead_);
                 break;
             default:
                 MxSoftmaxVf<true, 2U>(sStagePtr, rowMaxPtr, rowSumPtr, alphaPtr, scratchPtr, absRowBase,
                                       task.kvColStart, qLen, kvLen, windowLeft_, windowRight_, scaleValue_,
-                                      softcapValue_, subRows_, activeRows_, rowsPerHead_);
+                                      softcapValue_, subRows_, activeRows_, kvTile_, kvGroups_, rowsPerHead_);
                 break;
             }
         } else {
@@ -1491,17 +1662,17 @@ class BlockOnlineSoftmaxMxFwd {
             case 0U:
                 MxSoftmaxVf<false, 0U>(sStagePtr, rowMaxPtr, rowSumPtr, alphaPtr, scratchPtr, absRowBase,
                                        task.kvColStart, qLen, kvLen, windowLeft_, windowRight_, scaleValue_,
-                                       softcapValue_, subRows_, activeRows_, rowsPerHead_);
+                                       softcapValue_, subRows_, activeRows_, kvTile_, kvGroups_, rowsPerHead_);
                 break;
             case 1U:
                 MxSoftmaxVf<false, 1U>(sStagePtr, rowMaxPtr, rowSumPtr, alphaPtr, scratchPtr, absRowBase,
                                        task.kvColStart, qLen, kvLen, windowLeft_, windowRight_, scaleValue_,
-                                       softcapValue_, subRows_, activeRows_, rowsPerHead_);
+                                       softcapValue_, subRows_, activeRows_, kvTile_, kvGroups_, rowsPerHead_);
                 break;
             default:
                 MxSoftmaxVf<false, 2U>(sStagePtr, rowMaxPtr, rowSumPtr, alphaPtr, scratchPtr, absRowBase,
                                        task.kvColStart, qLen, kvLen, windowLeft_, windowRight_, scaleValue_,
-                                       softcapValue_, subRows_, activeRows_, rowsPerHead_);
+                                       softcapValue_, subRows_, activeRows_, kvTile_, kvGroups_, rowsPerHead_);
                 break;
             }
         }
@@ -1510,13 +1681,24 @@ class BlockOnlineSoftmaxMxFwd {
     // Dynamic per-32 E8M0 quantization of the sub-core's rows.
     __aicore__ inline void Quantize(uint32_t sStage)
     {
+        if (activeRows_ == 0U) {
+            // Seed P data / P-scale once per task (inside the tile loop after
+            // the kPEventId wait so the previous task's MTE3 copy is drained).
+            if (!emptyFilled_) {
+                MxFillEmptySubcoreVf(reinterpret_cast<__ubuf__ uint8_t*>(p_.GetPhyAddr()),
+                                     reinterpret_cast<__ubuf__ uint8_t*>(pScale_.GetPhyAddr()), subRows_, kvTile_,
+                                     kvGroups_);
+                emptyFilled_ = true;
+            }
+            return;
+        }
         if (fusedDone_) {
             return;
         }
         __ubuf__ float* sStagePtr = reinterpret_cast<__ubuf__ float*>(sBase_.GetPhyAddr()) + sStage * sStageFloats_;
         MxQuantizeVf(sStagePtr, reinterpret_cast<__ubuf__ uint8_t*>(p_.GetPhyAddr()),
                      reinterpret_cast<__ubuf__ uint8_t*>(pScale_.GetPhyAddr()),
-                     reinterpret_cast<__ubuf__ uint8_t*>(redTmp_.GetPhyAddr()), subRows_);
+                     reinterpret_cast<__ubuf__ uint8_t*>(redTmp_.GetPhyAddr()), subRows_, kvGroups_);
     }
 
     // UB -> L1P, no GM transit.
@@ -1564,7 +1746,7 @@ class BlockOnlineSoftmaxMxFwd {
 
     Catlass::Arch::Resource<ArchTag>& resource_;
     fa950_mx_plan::L1Plan l1Plan_;
-    fa950_mx_plan::UbPlanStaged ubPlan_;
+    fa950_mx_plan::UbPlanTransposed ubPlan_;
     uint32_t qRows_;
     uint32_t kvTile_;
     uint32_t dvPad_;
@@ -1589,13 +1771,12 @@ class BlockOnlineSoftmaxMxFwd {
     AscendC::LocalTensor<uint8_t> pScale_;
     AscendC::LocalTensor<float> bcast_;
     AscendC::LocalTensor<float> chunk_;
-    AscendC::LocalTensor<float> quantAbs_;
-    AscendC::LocalTensor<float> quantMul_;
     AscendC::LocalTensor<float> rowMax_;
     AscendC::LocalTensor<float> rowSum_;
     AscendC::LocalTensor<float> alpha_;
     AscendC::LocalTensor<uint8_t> redTmp_;
     bool fusedDone_ = false;
+    bool emptyFilled_{false};
     bool pendingO_{false};
     uint32_t pendingOStage_{0U};
 };
