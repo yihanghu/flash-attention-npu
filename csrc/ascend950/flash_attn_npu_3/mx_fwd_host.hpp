@@ -162,7 +162,9 @@ inline Geometry PickGeometry(int64_t dqk, int64_t dv)
 {
     Geometry g = PadGeometry(dqk, dv);
     g.qTile = fa950_mx_plan::kProdQRows;
-    if (!GeometryFits(fa950_mx_plan::kProdQRows, g.kvTile, g.dqkPad, g.dvPad)) {
+    if (GeometryFits(fa950_mx_plan::kProdQRowsD128, g.kvTile, g.dqkPad, g.dvPad)) {
+        g.qTile = fa950_mx_plan::kProdQRowsD128;
+    } else if (!GeometryFits(fa950_mx_plan::kProdQRows, g.kvTile, g.dqkPad, g.dvPad)) {
         g.qTile = fa950_mx_plan::kProdQRowsD512;
     }
     TORCH_CHECK(GeometryFits(g.qTile, g.kvTile, g.dqkPad, g.dvPad),
@@ -755,21 +757,21 @@ mx_fwd_host(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, const
     // device-only, so head fusion is disabled there.
     const bool uniformQ = capturing ? (!isTnd) : (minQLen == maxQLenActual);
     const uint32_t gqaGroup = static_cast<uint32_t>(numHeads / numHeadsKv);
-    uint32_t headFusion = 1U;
-    uint32_t qTile = 0U;
-    if (effMaxQ > 0 && effMaxQ <= 16 && gqaGroup > 1U && static_cast<uint64_t>(effMaxQ) * gqaGroup <= 128U &&
-        uniformQ && !(capturing && isTnd)) {
-        const uint32_t needRows = static_cast<uint32_t>(effMaxQ) * gqaGroup;
-        for (uint32_t cand : {32U, 64U, 128U}) {
-            if (cand >= needRows && GeometryFits(cand, kvTile, dqkPad, dvPad)) {
-                headFusion = gqaGroup;
-                qTile = cand;
-                break;
+    auto chooseQGeometry = [&](int64_t maxQ, bool fusionUniform, uint32_t& headFusionOut, uint32_t& qTileOut) {
+        headFusionOut = 1U;
+        qTileOut = 0U;
+        if (maxQ > 0 && maxQ <= 16 && gqaGroup > 1U && static_cast<uint64_t>(maxQ) * gqaGroup <= 128U &&
+            fusionUniform) {
+            const uint32_t needRows = static_cast<uint32_t>(maxQ) * gqaGroup;
+            for (uint32_t cand : {32U, 64U, 128U}) {
+                if (cand >= needRows && GeometryFits(cand, kvTile, dqkPad, dvPad)) {
+                    headFusionOut = gqaGroup;
+                    qTileOut = cand;
+                    return;
+                }
             }
         }
-    }
-    if (qTile == 0U) {
-        headFusion = 1U;
+        headFusionOut = 1U;
         auto firstFit = [&](std::initializer_list<uint32_t> cands) -> uint32_t {
             for (uint32_t cand : cands) {
                 if (GeometryFits(cand, kvTile, dqkPad, dvPad)) {
@@ -778,16 +780,19 @@ mx_fwd_host(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, const
             }
             return 0U;
         };
-        if (effMaxQ <= 32) {
-            qTile = firstFit({32U, 64U});
-        } else if (effMaxQ <= 64) {
-            qTile = firstFit({64U, 32U});
+        if (maxQ <= 32) {
+            qTileOut = firstFit({32U, 64U, 128U});
+        } else if (maxQ <= 64) {
+            qTileOut = firstFit({64U, 32U});
         } else {
-            qTile = firstFit({64U, 32U});
+            qTileOut = firstFit({128U, 64U, 32U});
         }
-        TORCH_CHECK(qTile != 0U, "native MXFP8 geometry does not fit the Ascend950 L1 / UB / L0 budget: dqk=", dqk,
-                    " dv=", dv, " dqkPad=", dqkPad, " dvPad=", dvPad);
-    }
+    };
+    uint32_t headFusion = 1U;
+    uint32_t qTile = 0U;
+    chooseQGeometry(effMaxQ, uniformQ && !(capturing && isTnd), headFusion, qTile);
+    TORCH_CHECK(qTile != 0U, "native MXFP8 geometry does not fit the Ascend950 L1 / UB / L0 budget: dqk=", dqk,
+                " dv=", dv, " dqkPad=", dqkPad, " dvPad=", dvPad);
     const uint32_t taskHeads = static_cast<uint32_t>(numHeads) / headFusion;
     uint32_t qSeqPad = 0;
     uint32_t kvSeqPad = 0;
