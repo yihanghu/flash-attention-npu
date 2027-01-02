@@ -44,9 +44,11 @@
 // per-32 E8M0 quantizer uses the same strict mantissa test and reciprocal
 // bit pattern as FaMx::GroupExponent / FaMx::ScaleReciprocal.
 //
-// Row ownership: with a SPLIT_M fixpipe, sub-core 0 owns rows [0, qRows/2) and
-// sub-core 1 rows [qRows/2, qRows), each in its own UB instance at the same
-// logical addresses. Nothing here adds a sub-core offset to a UB address.
+// Row ownership: the production QK fixpipe uses SPLIT_N on the transposed
+// [kvTile][qRows] S tile, so sub-core 0 owns query rows [0, qRows/2) and
+// sub-core 1 owns [qRows/2, qRows), each packed as kv-major [kvTile][subRows]
+// in its own UB instance at the same logical addresses. Nothing here adds a
+// sub-core offset to a UB address.
 
 #include <cstdint>
 #include <limits>
@@ -192,7 +194,7 @@ __simd_vf__ inline void MxInitPatternsVf(__ubuf__ uint8_t* scratch)
 // kv-major [kvTile=128][subRows]. Pass 1 applies scale -> softcap -> mask and
 // keeps the running max per lane; Pass 2 computes p = exp(s - m_new) per group
 // of 32 kv positions and its per-row sum and group amax. The arithmetic order
-// matches the row-major production path; only the reduction tree changed from
+// matches the row-major gate path; only the reduction tree changed from
 // per-row Reduce to a sequential lane-wise loop over 128 kv positions.
 //
 // kMaskMode: 0 = whole tile visible for every active row, 1 = causal
@@ -418,7 +420,7 @@ __simd_vf__ inline void MxSoftmaxVf(__ubuf__ float* sStage, __ubuf__ float* rowM
 //
 // Each group g owns 32 kv positions for all subRows rows. The group amax is
 // already in scratch from MxSoftmaxVf; Phase B computes the scale byte and
-// reciprocal per lane (row) exactly like the row-major quantizer, writing the
+// reciprocal per lane (row) exactly like the gate row-major quantizer, writing the
 // raw scale bytes to tempScale[g][row] (packed 4 bytes per 32-bit lane). Phase
 // C multiplies the four kv rows of each 4-column slice, RNE-casts to E4M3FN
 // into byte lanes ZERO..THREE, ORs them into one 256 B register and scatters

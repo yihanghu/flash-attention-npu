@@ -475,14 +475,14 @@ static_assert(UbFits(MakeUbPlan(64U, 256U, 80U, 8U, 16384U, 1024U)), "UB budget,
 
 // ─── production configuration budget table (design doc 10.2 / 10.5) ─────────
 //
-// Production geometry: qRows = 64 (subRows = 32), kvTile = 128, two K / V L1
-// stages, three L1P P stages, two S UB stages, two O-tmp UB stages, no P-scale
-// readback (production never reads the consumed L1P P scale back, so
-// readbackBytes = 0 and the debug id 7 stays unused).
-//
-// D = 512 is the one shape that cannot keep qRows = 64: the staged UB slice list
-// needs 320864 B there, over the 248 KiB per-sub-core budget, so D512 uses
-// qRows = 32 (subRows = 16) and 187488 B.
+// Production geometry: kvTile = 128, two K / V L1 stages, three L1P P stages,
+// two S UB stages, two O-tmp UB stages, no P-scale readback (production never
+// reads the consumed L1P P scale back, so readbackBytes = 0 and the debug id 7
+// stays unused). The host picks qRows per shape from {128, 64, 32}: qRows = 128
+// (subRows = 64) fits at D <= 128, qRows = 64 (subRows = 32) is the generic
+// fallback, and D = 512 is the one shape that cannot keep qRows = 64 because
+// the staged UB slice list needs 320864 B there, over the 248 KiB per-sub-core
+// budget, so D512 uses qRows = 32 (subRows = 16) and 187488 B.
 
 constexpr uint32_t kProdQRowsD128 = 128U;
 constexpr uint32_t kProdQRows = 64U;

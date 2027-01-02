@@ -7,13 +7,12 @@
 // (design doc 10.2 / 10.3 / 10.5).
 //
 // This is a self-contained production entry, NOT an integration into
-// fwd_kernel.cpp. The reason is design doc 10.5 decision 3: production MX QK
-// must keep A = Q / B = K so that S lands in UB row-major as [qRows][kvTile],
-// while the existing production pipeline transposes QK (A = K, B = Q) to get a
-// kv-major S. Bolting the MX blocks into that pipeline would have silently
-// violated the contract, so the MX path gets its own schedule instead. The
-// blocks themselves (qk_matmul_mx.hpp / pv_matmul_mx.hpp /
-// online_softmax_mx_fwd.hpp) are the ones the M2-0 gate validated on hardware.
+// fwd_kernel.cpp. Production MX QK is transposed like the BF16 pipeline:
+// A = K / B = Q, so S lands in each AIV's UB kv-major as [kvTile][qRows/2]
+// through a SPLIT_N fixpipe and one softmax lane owns one query row. The
+// blocks themselves (qk_matmul_mx.hpp BlockQkMatmulMxT / pv_matmul_mx.hpp /
+// online_softmax_mx_fwd.hpp) are the production siblings of the ones the M2-0
+// gate validated on hardware.
 //
 // Pipeline per KV tile (kvStages = 2, pStages = 3, sStages = 2, oStages = 2):
 //
