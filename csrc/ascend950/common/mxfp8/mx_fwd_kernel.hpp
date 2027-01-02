@@ -307,11 +307,26 @@ __aicore__ inline void MxFwdBody(const MxFwdArgs& a)
     const uint32_t readbackBytes = kDumpPScale ? 2U * fa950_mx_plan::PScaleHalfBytes(qRows, kvTile) : 0U;
     const auto l1Plan = fa950_mx_plan::MakeL1Plan(qRows, kvTile, dqkPad, dvPad, fa950_mx_plan::KV_L1_BUF_NUM,
                                                   fa950_mx_plan::P_L1_BUF_NUM);
-    const auto ubPlan = fa950_mx_plan::MakeUbPlanTransposed(
+    const auto stagedPlan = fa950_mx_plan::MakeUbPlanStaged(
+        subRows, kvTile, dvPad, FaMxBlock::BlockOnlineSoftmaxMxFwd::kChunkRows, FaMx::kReduceTmpBytes,
+        fa950_mx_plan::UB_S_BUF_STAGES, fa950_mx_plan::UB_OTMP_BUF_STAGES, readbackBytes);
+    const auto transposedPlan = fa950_mx_plan::MakeUbPlanTransposed(
         subRows, kvTile, dvPad, fa950_mx_plan::kProdTransposedRedTmpBytes, fa950_mx_plan::UB_S_BUF_STAGES,
         fa950_mx_plan::UB_OTMP_BUF_STAGES, readbackBytes);
+    // Keep the Round 6 staged plan + fixed-group VF path for kvTile=128
+    // geometries that fit it (D128 prefill / decode / small-Q tiles); new
+    // geometries (D192 q128, D256 q96, D512 q64) and the kvTile=256 hook use the
+    // slim transposed plan + parameterized g4/g8 VF path.
+    const bool useLegacyPlan =
+        (kvTile == fa950_mx_plan::kProdKvTile) && (subRows <= 64U) && fa950_mx_plan::UbFits(stagedPlan);
+    const auto ubView = useLegacyPlan ? FaMxBlock::MakeMxSoftmaxUbView(stagedPlan)
+                                      : FaMxBlock::MakeMxSoftmaxUbView(transposedPlan);
+    fa950_mx_plan::UbPlan ubAicPlan{};
+    ubAicPlan.s = ubView.s;
+    ubAicPlan.oTmp = ubView.oTmp;
     ASCENDC_ASSERT((fa950_mx_plan::L1Fits(l1Plan)), { KERNEL_LOG(KERNEL_ERROR, "L1 plan does not fit"); });
-    ASCENDC_ASSERT((fa950_mx_plan::UbFits(ubPlan)), { KERNEL_LOG(KERNEL_ERROR, "UB plan does not fit"); });
+    ASCENDC_ASSERT((useLegacyPlan ? fa950_mx_plan::UbFits(stagedPlan) : fa950_mx_plan::UbFits(transposedPlan)),
+                   { KERNEL_LOG(KERNEL_ERROR, "UB plan does not fit"); });
     ASCENDC_ASSERT((!kDumpPScale || (readbackBytes % 32U == 0U && readbackBytes > 0U)),
                    { KERNEL_LOG(KERNEL_ERROR, "the debug readback must be a whole number of 32 B blocks"); });
 
@@ -364,8 +379,8 @@ __aicore__ inline void MxFwdBody(const MxFwdArgs& a)
         gDirectMeta.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(a.directMetaAddr));
     }
 
-    BlockQkMatmulMxT qk(resource, l1Plan, ubPlan, qRows, kvTile, dqkPad);
-    BlockPvMatmulMx pv(resource, l1Plan, ubPlan, qRows, kvTile, dvPad);
+    BlockQkMatmulMxT qk(resource, l1Plan, ubAicPlan, qRows, kvTile, dqkPad);
+    BlockPvMatmulMx pv(resource, l1Plan, ubAicPlan, qRows, kvTile, dvPad);
 
     // Every L1P P stage starts free. The counters are never re-seeded: each tile
     // is a balanced wait/set pair on both sides, so every counter is back at its
@@ -387,7 +402,7 @@ __aicore__ inline void MxFwdBody(const MxFwdArgs& a)
     AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(EVENT_ID1);
     AscendC::SetFlag<AscendC::HardEvent::FIX_M>(EVENT_ID0);
 
-    auto readbackUb = resource.ubBuf.template GetBufferByByte<uint8_t>(ubPlan.readback);
+    auto readbackUb = resource.ubBuf.template GetBufferByByte<uint8_t>(ubView.readback);
 
     for (uint32_t task = coreIdx; task < totalTasks; task += blockNum) {
         const MxTaskCoord tc = MxDecodeTask(task, qTilesPerBatch, taskHeads, numSplits);
@@ -578,7 +593,7 @@ __aicore__ inline void MxFwdBody(const MxFwdArgs& a)
                     qk.LoadKPipe(gK, gKScale, kDataOff, kScaleOff, kvStage);
                     pv.LoadVPipe(gV, gVScale, vDataOff, vScaleOff, kvStage);
                 }
-                qk.ComputeQKPipe(kDataOff, kScaleOff, ubPlan.s + sStage * ubPlan.sBytes, sFlag, kvStage);
+                qk.ComputeQKPipe(kDataOff, kScaleOff, ubView.s + sStage * ubView.sBytes, sFlag, kvStage);
             }
 
             // Steady state: produce tile t+1's S (its K/V load and QK) while
@@ -620,7 +635,7 @@ __aicore__ inline void MxFwdBody(const MxFwdArgs& a)
                         qk.LoadKPipe(gK, gKScale, kDataOff, kScaleOff, nextKvStage);
                         pv.LoadVPipe(gV, gVScale, vDataOff, vScaleOff, nextKvStage);
                     }
-                    qk.ComputeQKPipe(kDataOff, kScaleOff, ubPlan.s + nextSStage * ubPlan.sBytes, sFlag, nextKvStage);
+                    qk.ComputeQKPipe(kDataOff, kScaleOff, ubView.s + nextSStage * ubView.sBytes, sFlag, nextKvStage);
                 }
 
                 const uint32_t kvStage = exec % fa950_mx_plan::KV_L1_BUF_NUM;
@@ -630,7 +645,7 @@ __aicore__ inline void MxFwdBody(const MxFwdArgs& a)
                 const uint32_t vScaleOff = fa950_mx_plan::VScaleOffset(l1Plan, kvStage);
                 const auto pFlag = static_cast<Catlass::Arch::FlagID>(fa950_mx_plan::PFlagId(pStage));
                 const auto oFlag = static_cast<Catlass::Arch::FlagID>(fa950_mx_plan::OFlagId(oStage));
-                pv.ComputePVPipe(vDataOff, vScaleOff, pStage, ubPlan.oTmp + oStage * ubPlan.oTmpBytes, pFlag, oFlag,
+                pv.ComputePVPipe(vDataOff, vScaleOff, pStage, ubView.oTmp + oStage * ubView.oTmpBytes, pFlag, oFlag,
                                  kvStage);
 
                 if constexpr (kDumpPScale) {
@@ -719,7 +734,7 @@ __aicore__ inline void MxFwdBody(const MxFwdArgs& a)
     // production (mha_fwd.cpp: launchRuntime.scaleValue).
     const float scaleValue = a.softcap > 0.0f ? 2.0f * a.softmaxScale / a.softcap : a.softmaxScale;
 
-    BlockOnlineSoftmaxMxFwd softmax(resource, l1Plan, ubPlan, qRows, kvTile, dvPad, dv, scaleValue, a.softcap,
+    BlockOnlineSoftmaxMxFwd softmax(resource, l1Plan, ubView, qRows, kvTile, dvPad, dv, scaleValue, a.softcap,
                                     a.windowLeft, a.windowRight);
 
     // Hand every S UB stage and every O tmp UB stage to the AIC once, before the
@@ -733,7 +748,7 @@ __aicore__ inline void MxFwdBody(const MxFwdArgs& a)
         }
     }
 
-    auto readbackUb = resource.ubBuf.template GetBufferByByte<uint8_t>(ubPlan.readback);
+    auto readbackUb = resource.ubBuf.template GetBufferByByte<uint8_t>(ubView.readback);
 
     for (uint32_t task = coreIdx; task < totalTasks; task += blockNum) {
         const MxTaskCoord tc = MxDecodeTask(task, qTilesPerBatch, taskHeads, numSplits);
