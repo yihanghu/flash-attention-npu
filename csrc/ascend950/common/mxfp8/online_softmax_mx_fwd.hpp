@@ -482,6 +482,292 @@ __simd_vf__ inline void MxSoftmaxVf(__ubuf__ float* sStage, __ubuf__ float* rowM
     StoreAlign(rowSum, newSumReg, mActive);
 }
 
+// Two-pass Pass 1: scale -> softcap -> mask -> lane-wise running max. S is
+// read but never rewritten (Pass 2 recomputes raw S), and rowSum / alpha are
+// not touched. The reduction order matches the first pass of MxSoftmaxVf.
+template <bool kSoftcap, uint32_t kMaskMode>
+__simd_vf__ inline void MxRowMaxVf(__ubuf__ float* sStage, __ubuf__ float* rowMax, uint32_t absRowBase,
+                                   uint32_t kvColStart, int32_t qLen, int32_t kvLen, int32_t windowLeft,
+                                   int32_t windowRight, float scale, float softcap, uint32_t subRows,
+                                   uint32_t activeRows, uint32_t kvTile, uint32_t rowsPerHead = 0U)
+{
+    using namespace AscendC::MicroAPI;
+    if (activeRows == 0U) {
+        return;
+    }
+    MaskReg full = CreateMask<float, MaskPattern::ALL>();
+    uint32_t active = activeRows;
+    MaskReg mActive = UpdateMask<float>(active);
+
+    RegTensor<int32_t> token;
+    Arange<int32_t>(token, static_cast<int32_t>(absRowBase));
+    if (rowsPerHead > 0U) {
+        if (rowsPerHead == 1U) {
+            Duplicate(token, static_cast<int32_t>(0), full);
+        } else {
+            RegTensor<int32_t> divisor;
+            RegTensor<int32_t> quotient;
+            RegTensor<int32_t> product;
+            Duplicate(divisor, static_cast<int32_t>(rowsPerHead), full);
+            Div(quotient, token, divisor, full);
+            Mul(product, quotient, divisor, full);
+            Sub(token, token, product, full);
+        }
+        MaskReg mTokValid;
+        Compares<int32_t, AscendC::CMPMODE::LT>(mTokValid, token, qLen, full);
+        And(mActive, mActive, mTokValid, full);
+    }
+
+    RegTensor<float> maskValueReg;
+    Duplicate(maskValueReg, FaMx::kMaskValue, full);
+
+    int32_t loLimit = 0;
+    int32_t hiLimit = 0;
+    if constexpr (kMaskMode == 2U) {
+        loLimit = (windowLeft >= 0) ? windowLeft : 1000000000;
+        hiLimit = (windowRight >= 0) ? windowRight : 1000000000;
+    }
+    const int32_t kvLast = kvLen - 1;
+    const int32_t centerBase = kvLen - qLen;
+    const int32_t colStartI = static_cast<int32_t>(kvColStart);
+
+    constexpr float kNegInf = -std::numeric_limits<float>::max();
+    RegTensor<float> t0, t1, t2, t3, t4, t5, t6, t7;
+    Duplicate(t0, kNegInf, full);
+    Duplicate(t1, kNegInf, full);
+    Duplicate(t2, kNegInf, full);
+    Duplicate(t3, kNegInf, full);
+    Duplicate(t4, kNegInf, full);
+    Duplicate(t5, kNegInf, full);
+    Duplicate(t6, kNegInf, full);
+    Duplicate(t7, kNegInf, full);
+#define MX_RM_STEP(KOFF, ACC)                                                                                          \
+    do {                                                                                                               \
+        const uint32_t k_ = kb + (KOFF);                                                                               \
+        __ubuf__ float* sRow_ = sStage + k_ * subRows;                                                                 \
+        RegTensor<float> sv_;                                                                                          \
+        LoadAlign(sv_, sRow_);                                                                                         \
+        Muls(sv_, sv_, scale, full);                                                                                   \
+        if constexpr (kSoftcap) {                                                                                      \
+            RegTensor<float> e_;                                                                                       \
+            RegTensor<float> den_;                                                                                     \
+            Mins(sv_, sv_, 17.6f, full);                                                                               \
+            Exp(e_, sv_, full);                                                                                        \
+            Adds(den_, e_, 1.0f, full);                                                                                \
+            Adds(e_, e_, -1.0f, full);                                                                                 \
+            Muls(e_, e_, softcap, full);                                                                               \
+            Div(sv_, e_, den_, full);                                                                                  \
+        }                                                                                                              \
+        if constexpr (kMaskMode != 0U) {                                                                               \
+            const int32_t colAbs_ = colStartI + static_cast<int32_t>(k_);                                              \
+            MaskReg vis_;                                                                                              \
+            if constexpr (kMaskMode == 1U) {                                                                           \
+                Compares<int32_t, AscendC::CMPMODE::GE>(vis_, token, colAbs_ - centerBase, full);                      \
+            } else {                                                                                                   \
+                const int32_t thrLoRaw_ = colAbs_ - centerBase - hiLimit;                                              \
+                const int32_t thrHiRaw_ = colAbs_ - centerBase + loLimit;                                              \
+                const int32_t thrLo_ = (colAbs_ > kvLast) ? 1 : thrLoRaw_;                                             \
+                const int32_t thrHi_ = (colAbs_ > kvLast) ? 0 : thrHiRaw_;                                             \
+                MaskReg ge_;                                                                                           \
+                MaskReg le_;                                                                                           \
+                Compares<int32_t, AscendC::CMPMODE::GE>(ge_, token, thrLo_, full);                                     \
+                Compares<int32_t, AscendC::CMPMODE::LE>(le_, token, thrHi_, full);                                     \
+                And(vis_, ge_, le_, full);                                                                             \
+            }                                                                                                          \
+            And(vis_, vis_, mActive, full);                                                                            \
+            Select(sv_, sv_, maskValueReg, vis_);                                                                      \
+        } else {                                                                                                       \
+            Select(sv_, sv_, maskValueReg, mActive);                                                                   \
+        }                                                                                                              \
+        Max(ACC, ACC, sv_, full);                                                                                      \
+    } while (0)
+    for (uint32_t kb = 0U; kb < kvTile; kb += 8U) {
+        MX_RM_STEP(0U, t0);
+        MX_RM_STEP(1U, t1);
+        MX_RM_STEP(2U, t2);
+        MX_RM_STEP(3U, t3);
+        MX_RM_STEP(4U, t4);
+        MX_RM_STEP(5U, t5);
+        MX_RM_STEP(6U, t6);
+        MX_RM_STEP(7U, t7);
+    }
+#undef MX_RM_STEP
+    Max(t0, t0, t1, full);
+    Max(t2, t2, t3, full);
+    Max(t4, t4, t5, full);
+    Max(t6, t6, t7, full);
+    Max(t0, t0, t2, full);
+    Max(t4, t4, t6, full);
+    RegTensor<float> tileMax;
+    Max(tileMax, t0, t4, full);
+
+    RegTensor<float> oldMax;
+    RegTensor<float> newMaxReg;
+    LoadAlign(oldMax, rowMax);
+    Max(newMaxReg, oldMax, tileMax, mActive);
+    StoreAlign(rowMax, newMaxReg, mActive);
+}
+
+// Two-pass Pass 2: with the task-wide fixed row max already in rowMax, turn
+// raw S into p = exp(scale*S (+softcap) masked - fixedMax), write p back into
+// sStage for the dynamic quantizer, accumulate rowSum without any rescale, and
+// store the per-group p amax for the quantizer.
+template <bool kSoftcap, uint32_t kMaskMode>
+__simd_vf__ inline void MxFixedMaxSoftmaxVf(__ubuf__ float* sStage, __ubuf__ float* rowMax, __ubuf__ float* rowSum,
+                                            __ubuf__ uint8_t* scratch, uint32_t absRowBase, uint32_t kvColStart,
+                                            int32_t qLen, int32_t kvLen, int32_t windowLeft, int32_t windowRight,
+                                            float scale, float softcap, uint32_t subRows, uint32_t activeRows,
+                                            uint32_t kvTile, uint32_t kvGroups, uint32_t rowsPerHead = 0U)
+{
+    using namespace AscendC::MicroAPI;
+    if (activeRows == 0U) {
+        return;
+    }
+    MaskReg full = CreateMask<float, MaskPattern::ALL>();
+    uint32_t subCnt = subRows;
+    MaskReg mSub = UpdateMask<float>(subCnt);
+    uint32_t active = activeRows;
+    MaskReg mActive = UpdateMask<float>(active);
+    __ubuf__ float* groupAmax = reinterpret_cast<__ubuf__ float*>(scratch + kMxScratchGroupAmax);
+
+    RegTensor<int32_t> token;
+    Arange<int32_t>(token, static_cast<int32_t>(absRowBase));
+    if (rowsPerHead > 0U) {
+        if (rowsPerHead == 1U) {
+            Duplicate(token, static_cast<int32_t>(0), full);
+        } else {
+            RegTensor<int32_t> divisor;
+            RegTensor<int32_t> quotient;
+            RegTensor<int32_t> product;
+            Duplicate(divisor, static_cast<int32_t>(rowsPerHead), full);
+            Div(quotient, token, divisor, full);
+            Mul(product, quotient, divisor, full);
+            Sub(token, token, product, full);
+        }
+        MaskReg mTokValid;
+        Compares<int32_t, AscendC::CMPMODE::LT>(mTokValid, token, qLen, full);
+        And(mActive, mActive, mTokValid, full);
+    }
+
+    RegTensor<float> maskValueReg;
+    Duplicate(maskValueReg, FaMx::kMaskValue, full);
+
+    RegTensor<float> fixedMax;
+    RegTensor<float> initMax;
+    Duplicate(initMax, FaMx::kRowMaxInit, full);
+    LoadAlign(fixedMax, rowMax);
+    Select(fixedMax, fixedMax, initMax, mActive);
+
+    int32_t loLimit = 0;
+    int32_t hiLimit = 0;
+    if constexpr (kMaskMode == 2U) {
+        loLimit = (windowLeft >= 0) ? windowLeft : 1000000000;
+        hiLimit = (windowRight >= 0) ? windowRight : 1000000000;
+    }
+    const int32_t kvLast = kvLen - 1;
+    const int32_t centerBase = kvLen - qLen;
+    const int32_t colStartI = static_cast<int32_t>(kvColStart);
+
+    RegTensor<float> sum0, sum1, sum2, sum3, sum4, sum5, sum6, sum7;
+    Duplicate(sum0, 0.0f, full);
+    Duplicate(sum1, 0.0f, full);
+    Duplicate(sum2, 0.0f, full);
+    Duplicate(sum3, 0.0f, full);
+    Duplicate(sum4, 0.0f, full);
+    Duplicate(sum5, 0.0f, full);
+    Duplicate(sum6, 0.0f, full);
+    Duplicate(sum7, 0.0f, full);
+#define MX_FM_STEP(KOFF, SUMACC, GACC)                                                                                 \
+    do {                                                                                                               \
+        const uint32_t k_ = g * 32U + kb + (KOFF);                                                                     \
+        __ubuf__ float* sRow_ = sStage + k_ * subRows;                                                                 \
+        RegTensor<float> sv_;                                                                                          \
+        RegTensor<float> pv_;                                                                                          \
+        LoadAlign(sv_, sRow_);                                                                                         \
+        Muls(sv_, sv_, scale, full);                                                                                   \
+        if constexpr (kSoftcap) {                                                                                      \
+            RegTensor<float> e_;                                                                                       \
+            RegTensor<float> den_;                                                                                     \
+            Mins(sv_, sv_, 17.6f, full);                                                                               \
+            Exp(e_, sv_, full);                                                                                        \
+            Adds(den_, e_, 1.0f, full);                                                                                \
+            Adds(e_, e_, -1.0f, full);                                                                                 \
+            Muls(e_, e_, softcap, full);                                                                               \
+            Div(sv_, e_, den_, full);                                                                                  \
+        }                                                                                                              \
+        if constexpr (kMaskMode != 0U) {                                                                               \
+            const int32_t colAbs_ = colStartI + static_cast<int32_t>(k_);                                              \
+            MaskReg vis_;                                                                                              \
+            if constexpr (kMaskMode == 1U) {                                                                           \
+                Compares<int32_t, AscendC::CMPMODE::GE>(vis_, token, colAbs_ - centerBase, full);                      \
+            } else {                                                                                                   \
+                const int32_t thrLoRaw_ = colAbs_ - centerBase - hiLimit;                                              \
+                const int32_t thrHiRaw_ = colAbs_ - centerBase + loLimit;                                              \
+                const int32_t thrLo_ = (colAbs_ > kvLast) ? 1 : thrLoRaw_;                                             \
+                const int32_t thrHi_ = (colAbs_ > kvLast) ? 0 : thrHiRaw_;                                             \
+                MaskReg ge_;                                                                                           \
+                MaskReg le_;                                                                                           \
+                Compares<int32_t, AscendC::CMPMODE::GE>(ge_, token, thrLo_, full);                                     \
+                Compares<int32_t, AscendC::CMPMODE::LE>(le_, token, thrHi_, full);                                     \
+                And(vis_, ge_, le_, full);                                                                             \
+            }                                                                                                          \
+            And(vis_, vis_, mActive, full);                                                                            \
+            Select(sv_, sv_, maskValueReg, vis_);                                                                      \
+        } else {                                                                                                       \
+            Select(sv_, sv_, maskValueReg, mActive);                                                                   \
+        }                                                                                                              \
+        ExpSub(pv_, sv_, fixedMax, full);                                                                              \
+        StoreAlign(sRow_, pv_, mSub);                                                                                  \
+        Add(SUMACC, SUMACC, pv_, full);                                                                                \
+        Max(GACC, GACC, pv_, full);                                                                                    \
+    } while (0)
+    for (uint32_t g = 0U; g < kvGroups; ++g) {
+        RegTensor<float> gm0, gm1, gm2, gm3, gm4, gm5, gm6, gm7;
+        Duplicate(gm0, 0.0f, full);
+        Duplicate(gm1, 0.0f, full);
+        Duplicate(gm2, 0.0f, full);
+        Duplicate(gm3, 0.0f, full);
+        Duplicate(gm4, 0.0f, full);
+        Duplicate(gm5, 0.0f, full);
+        Duplicate(gm6, 0.0f, full);
+        Duplicate(gm7, 0.0f, full);
+        for (uint32_t kb = 0U; kb < 32U; kb += 8U) {
+            MX_FM_STEP(0U, sum0, gm0);
+            MX_FM_STEP(1U, sum1, gm1);
+            MX_FM_STEP(2U, sum2, gm2);
+            MX_FM_STEP(3U, sum3, gm3);
+            MX_FM_STEP(4U, sum4, gm4);
+            MX_FM_STEP(5U, sum5, gm5);
+            MX_FM_STEP(6U, sum6, gm6);
+            MX_FM_STEP(7U, sum7, gm7);
+        }
+        Max(gm0, gm0, gm1, full);
+        Max(gm2, gm2, gm3, full);
+        Max(gm4, gm4, gm5, full);
+        Max(gm6, gm6, gm7, full);
+        Max(gm0, gm0, gm2, full);
+        Max(gm4, gm4, gm6, full);
+        Max(gm0, gm0, gm4, full);
+        StoreAlign(groupAmax + g * 64U, gm0, full);
+    }
+#undef MX_FM_STEP
+    Add(sum0, sum0, sum1, full);
+    Add(sum2, sum2, sum3, full);
+    Add(sum4, sum4, sum5, full);
+    Add(sum6, sum6, sum7, full);
+    Add(sum0, sum0, sum2, full);
+    Add(sum4, sum4, sum6, full);
+    RegTensor<float> sumVec;
+    Add(sumVec, sum0, sum4, full);
+    LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
+
+    RegTensor<float> oldSum;
+    RegTensor<float> newSumReg;
+    LoadAlign(oldSum, rowSum);
+    Add(newSumReg, oldSum, sumVec, mActive);
+    StoreAlign(rowSum, newSumReg, mActive);
+}
+
 // Transposed dynamic per-32 E8M0 quantization of p = exp(s - m_new).
 //
 // Each group g owns 32 kv positions for all subRows rows (kvGroups in {4, 8}).
@@ -2180,6 +2466,101 @@ class BlockOnlineSoftmaxMxFwd {
         pendingOStage_ = oStage;
     }
 
+    // Two-pass Pass 1 (AIV side): consume the S tile, update the task-wide
+    // running row max, and release S. S is not rewritten.
+    __aicore__ inline void RowMaxPass(const MxSoftmaxTask& task, uint32_t sStage)
+    {
+        const auto sFlag = static_cast<Catlass::Arch::FlagID>(fa950_mx_plan::SFlagId(sStage));
+        AivWaitCrossCore<PIPE_V>(sFlag);
+        __ubuf__ float* sStagePtr = reinterpret_cast<__ubuf__ float*>(sBase_.GetPhyAddr()) + sStage * sStageFloats_;
+        __ubuf__ float* rowMaxPtr = reinterpret_cast<__ubuf__ float*>(rowMax_.GetPhyAddr());
+        const uint32_t absRowBase = task.qRowStart + AscendC::GetSubBlockIdx() * subRows_;
+        const int32_t qLen = static_cast<int32_t>(task.qLen);
+        const int32_t kvLen = static_cast<int32_t>(task.kvLen);
+        const uint32_t maskMode = MaskModeFor(task, qLen, kvLen, absRowBase);
+        switch (maskMode) {
+        case 0U:
+            MxRowMaxVf<false, 0U>(sStagePtr, rowMaxPtr, absRowBase, task.kvColStart, qLen, kvLen, windowLeft_,
+                                  windowRight_, scaleValue_, softcapValue_, subRows_, activeRows_, kvTile_,
+                                  rowsPerHead_);
+            break;
+        case 1U:
+            MxRowMaxVf<false, 1U>(sStagePtr, rowMaxPtr, absRowBase, task.kvColStart, qLen, kvLen, windowLeft_,
+                                  windowRight_, scaleValue_, softcapValue_, subRows_, activeRows_, kvTile_,
+                                  rowsPerHead_);
+            break;
+        default:
+            MxRowMaxVf<false, 2U>(sStagePtr, rowMaxPtr, absRowBase, task.kvColStart, qLen, kvLen, windowLeft_,
+                                  windowRight_, scaleValue_, softcapValue_, subRows_, activeRows_, kvTile_,
+                                  rowsPerHead_);
+            break;
+        }
+        AscendC::PipeBarrier<PIPE_V>();
+        AivSetCrossCore<PIPE_V>(sFlag);
+    }
+
+    // Two-pass Pass 2 (AIV side): fixed-max softmax, quantize, and UB -> L1P.
+    __aicore__ inline void FixedMaxPass(const MxSoftmaxTask& task, uint32_t sStage, uint32_t pStage)
+    {
+        const auto sFlag = static_cast<Catlass::Arch::FlagID>(fa950_mx_plan::SFlagId(sStage));
+        const auto pFlag = static_cast<Catlass::Arch::FlagID>(fa950_mx_plan::PFlagId(pStage));
+
+        AivWaitCrossCore<PIPE_V>(sFlag);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(kPEventId);
+
+        __ubuf__ float* sStagePtr = reinterpret_cast<__ubuf__ float*>(sBase_.GetPhyAddr()) + sStage * sStageFloats_;
+        __ubuf__ float* rowMaxPtr = reinterpret_cast<__ubuf__ float*>(rowMax_.GetPhyAddr());
+        __ubuf__ float* rowSumPtr = reinterpret_cast<__ubuf__ float*>(rowSum_.GetPhyAddr());
+        __ubuf__ uint8_t* scratchPtr = reinterpret_cast<__ubuf__ uint8_t*>(redTmp_.GetPhyAddr());
+        const uint32_t absRowBase = task.qRowStart + AscendC::GetSubBlockIdx() * subRows_;
+        const int32_t qLen = static_cast<int32_t>(task.qLen);
+        const int32_t kvLen = static_cast<int32_t>(task.kvLen);
+        const uint32_t maskMode = MaskModeFor(task, qLen, kvLen, absRowBase);
+        switch (maskMode) {
+        case 0U:
+            MxFixedMaxSoftmaxVf<false, 0U>(sStagePtr, rowMaxPtr, rowSumPtr, scratchPtr, absRowBase, task.kvColStart,
+                                           qLen, kvLen, windowLeft_, windowRight_, scaleValue_, softcapValue_, subRows_,
+                                           activeRows_, kvTile_, kvGroups_, rowsPerHead_);
+            break;
+        case 1U:
+            MxFixedMaxSoftmaxVf<false, 1U>(sStagePtr, rowMaxPtr, rowSumPtr, scratchPtr, absRowBase, task.kvColStart,
+                                           qLen, kvLen, windowLeft_, windowRight_, scaleValue_, softcapValue_, subRows_,
+                                           activeRows_, kvTile_, kvGroups_, rowsPerHead_);
+            break;
+        default:
+            MxFixedMaxSoftmaxVf<false, 2U>(sStagePtr, rowMaxPtr, rowSumPtr, scratchPtr, absRowBase, task.kvColStart,
+                                           qLen, kvLen, windowLeft_, windowRight_, scaleValue_, softcapValue_, subRows_,
+                                           activeRows_, kvTile_, kvGroups_, rowsPerHead_);
+            break;
+        }
+        AscendC::PipeBarrier<PIPE_V>();
+        fusedDone_ = false;
+        Quantize(sStage);
+        AscendC::PipeBarrier<PIPE_V>();
+
+        AivSetCrossCore<PIPE_V>(sFlag);
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(kPEventId);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(kPEventId);
+        AivWaitCrossCore<PIPE_MTE3>(pFlag);
+        WriteL1P(pStage);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(kPEventId);
+        AivSetCrossCore<PIPE_MTE3>(pFlag);
+    }
+
+    // Two-pass Pass 2 (AIV side): the AIC fixpipes the cross-tile L0C
+    // accumulator directly into oAcc once per task. Hand the O buffer back to
+    // the AIC immediately; the next task's fixpipe cannot reach oAcc until this
+    // sub-core has finished the current task (sequential task loop and P
+    // production).
+    __aicore__ inline void AcquireTwoPassO()
+    {
+        const auto oFlag = static_cast<Catlass::Arch::FlagID>(fa950_mx_plan::OFlagId(0U));
+        AivWaitCrossCore<PIPE_V>(oFlag);
+        accumulated_ = true;
+        pendingO_ = false;
+        AivSetCrossCore<PIPE_V>(oFlag);
+    }
+
     // Final normalize, BF16 RNE cast and store into the caller's out / LSE
     // tensors. Rows past nrows are normalized in UB but never written, so the
     // store can never run past the caller's buffers. The caller must have
@@ -2364,22 +2745,14 @@ class BlockOnlineSoftmaxMxFwd {
     static constexpr int32_t kPEventId = 0;
     static constexpr int32_t kStoreEventId = 1;
 
-    // scale -> softcap -> mask -> rowmax / alpha / running max -> p -> rowsum.
-    __aicore__ inline void Softmax(const MxSoftmaxTask& task, uint32_t sStage, __ubuf__ float* alphaPtr)
+    // Classify the mask for one KV tile. Full means every active row sees every
+    // column of the tile and the tile is inside kvLen; Causal is the
+    // bottom-right diagonal with unlimited left; General handles arbitrary
+    // lengths and sliding windows.
+    __aicore__ inline uint32_t MaskModeFor(const MxSoftmaxTask& task, int32_t qLen, int32_t kvLen,
+                                           uint32_t absRowBase) const
     {
-        __ubuf__ float* sStagePtr = reinterpret_cast<__ubuf__ float*>(sBase_.GetPhyAddr()) + sStage * sStageFloats_;
-        __ubuf__ float* rowMaxPtr = reinterpret_cast<__ubuf__ float*>(rowMax_.GetPhyAddr());
-        __ubuf__ float* rowSumPtr = reinterpret_cast<__ubuf__ float*>(rowSum_.GetPhyAddr());
-        __ubuf__ uint8_t* scratchPtr = reinterpret_cast<__ubuf__ uint8_t*>(redTmp_.GetPhyAddr());
-        const uint32_t absRowBase = task.qRowStart + AscendC::GetSubBlockIdx() * subRows_;
-        const int32_t qLen = static_cast<int32_t>(task.qLen);
-        const int32_t kvLen = static_cast<int32_t>(task.kvLen);
         const int32_t colStart = static_cast<int32_t>(task.kvColStart);
-
-        // Classify the mask for this tile. Full means every active row sees
-        // every column of the tile and the tile is inside kvLen; Causal is
-        // the bottom-right diagonal with unlimited left; General handles
-        // arbitrary lengths and sliding windows.
         uint32_t maskMode = 2U;
         if (activeRows_ == 0U) {
             maskMode = 0U;
@@ -2427,6 +2800,20 @@ class BlockOnlineSoftmaxMxFwd {
                 maskMode = 1U;
             }
         }
+        return maskMode;
+    }
+
+    // scale -> softcap -> mask -> rowmax / alpha / running max -> p -> rowsum.
+    __aicore__ inline void Softmax(const MxSoftmaxTask& task, uint32_t sStage, __ubuf__ float* alphaPtr)
+    {
+        __ubuf__ float* sStagePtr = reinterpret_cast<__ubuf__ float*>(sBase_.GetPhyAddr()) + sStage * sStageFloats_;
+        __ubuf__ float* rowMaxPtr = reinterpret_cast<__ubuf__ float*>(rowMax_.GetPhyAddr());
+        __ubuf__ float* rowSumPtr = reinterpret_cast<__ubuf__ float*>(rowSum_.GetPhyAddr());
+        __ubuf__ uint8_t* scratchPtr = reinterpret_cast<__ubuf__ uint8_t*>(redTmp_.GetPhyAddr());
+        const uint32_t absRowBase = task.qRowStart + AscendC::GetSubBlockIdx() * subRows_;
+        const int32_t qLen = static_cast<int32_t>(task.qLen);
+        const int32_t kvLen = static_cast<int32_t>(task.kvLen);
+        const uint32_t maskMode = MaskModeFor(task, qLen, kvLen, absRowBase);
 
         fusedDone_ = false;
         if (ubPlan_.legacy) {

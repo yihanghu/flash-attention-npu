@@ -205,6 +205,52 @@ __aicore__ inline bool MxTileHasVisible(const MxSoftmaxTask& task, uint32_t qRow
     return tileFirst <= hiMax && tileLast >= loMin;
 }
 
+// Two-pass fixed-max path eligibility, shared by AIC and both AIVs so they
+// agree on every task. The path keeps the task-wide max and the O accumulator
+// in L0C across KV tiles, so softcap (online-only), FlashDecode partials and
+// fused GQA heads stay on the online path, and QK + PV must fit in L0C at once.
+// Round 8 A/B benchmark: two-pass fixed max re-runs QK on every visible tile,
+// which regressed fa4_mx prefill wall/device by 1.26x-1.55x across D128/192/
+// 256/512 causal and non-causal shapes (every shape slower). The path is kept
+// for reference/debug but disabled in production until a shape-specific win is
+// demonstrated.
+__aicore__ constexpr bool kMxEnableTwoPass = false;
+
+__aicore__ inline bool MxTwoPassBaseEligible(const MxFwdArgs& a, uint32_t qRows, uint32_t kvTile, uint32_t dvPad)
+{
+    if constexpr (!kMxEnableTwoPass) {
+        (void)a;
+        (void)qRows;
+        (void)kvTile;
+        (void)dvPad;
+        return false;
+    }
+    const uint64_t qkBytes = static_cast<uint64_t>(qRows) * kvTile * sizeof(float);
+    const uint64_t pvBytes = static_cast<uint64_t>(qRows) * dvPad * sizeof(float);
+    return a.softcap <= 0.0f && a.flashDecode == 0U && a.maxQSeqlen > 64U && a.headFusion == 1U &&
+           qkBytes + pvBytes <= static_cast<uint64_t>(fa950_mx_plan::L0C_CAPACITY);
+}
+
+// Count the visible KV tiles in [tileStart, tileEnd), saturating at cap. Both
+// halves of the block must see the same count.
+__aicore__ inline uint32_t MxCountVisibleTiles(uint32_t qRowStart, uint32_t qLen, uint32_t kvLen, uint32_t qRows,
+                                               uint32_t kvTile, uint32_t tileStart, uint32_t tileEnd,
+                                               int32_t windowLeft, int32_t windowRight, uint32_t cap)
+{
+    uint32_t count = 0U;
+    for (uint32_t t = tileStart; t < tileEnd && count < cap; ++t) {
+        MxSoftmaxTask probe{};
+        probe.qRowStart = qRowStart;
+        probe.kvColStart = t * kvTile;
+        probe.qLen = qLen;
+        probe.kvLen = kvLen;
+        if (MxTileHasVisible(probe, qRows, kvTile, t, windowLeft, windowRight)) {
+            ++count;
+        }
+    }
+    return count;
+}
+
 // Task decomposition shared by the AIC and both AIVs. Ordering is
 // [batch][qTile][split][head] with head fastest, so consecutive tasks cover the
 // same Q tile / split for different heads and a round-robin core assignment
@@ -401,6 +447,9 @@ __aicore__ inline void MxFwdBody(const MxFwdArgs& a)
     AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(EVENT_ID0);
     AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(EVENT_ID1);
     AscendC::SetFlag<AscendC::HardEvent::FIX_M>(EVENT_ID0);
+    // Two-pass PV accumulates in a second L0C region and orders its fixpipe
+    // with EVENT_ID1, independent of QK's EVENT_ID0.
+    AscendC::SetFlag<AscendC::HardEvent::FIX_M>(EVENT_ID1);
 
     auto readbackUb = resource.ubBuf.template GetBufferByByte<uint8_t>(ubView.readback);
 
@@ -571,7 +620,126 @@ __aicore__ inline void MxFwdBody(const MxFwdArgs& a)
             ++tCur;
         }
 
-        if (found) {
+        const bool twoPass = found && MxTwoPassBaseEligible(a, qRows, kvTile, dvPad) &&
+                             MxCountVisibleTiles(qTileIdx * qRows, qLen, kvLen, qRows, kvTile, tileStart, tileEnd,
+                                                 a.windowLeft, a.windowRight, 2U) >= 2U;
+        if (twoPass) {
+            // Pass 1: QK for every visible tile; AIVs reduce the task-wide max.
+            uint32_t exec1 = 0U;
+            for (uint32_t t = tCur; t < tileEnd; ++t) {
+                MxSoftmaxTask probe{};
+                probe.qRowStart = qTileIdx * qRows;
+                probe.kvColStart = t * kvTile;
+                probe.qLen = qLen;
+                probe.kvLen = kvLen;
+                if (!MxTileHasVisible(probe, qRows, kvTile, t, a.windowLeft, a.windowRight)) {
+                    continue;
+                }
+                setKvTile(t);
+                const uint32_t kvStage = exec1 % fa950_mx_plan::KV_L1_BUF_NUM;
+                const uint32_t sStage = exec1 % fa950_mx_plan::UB_S_BUF_STAGES;
+                const uint32_t kDataOff = fa950_mx_plan::KDataOffset(l1Plan, kvStage);
+                const uint32_t kScaleOff = fa950_mx_plan::KScaleOffset(l1Plan, kvStage);
+                const auto sFlag = static_cast<Catlass::Arch::FlagID>(fa950_mx_plan::SFlagId(sStage));
+                if (direct) {
+                    qk.LoadKPipeDirect(gK, gKScale, a.directKTokenStride, a.directKScaleTokenStride, kDataOff,
+                                       kScaleOff, kvStage);
+                } else {
+                    qk.LoadKPipe(gK, gKScale, kDataOff, kScaleOff, kvStage);
+                }
+                qk.ComputeQKPipe(kDataOff, kScaleOff, ubView.s + sStage * ubView.sBytes, sFlag, kvStage);
+                ++exec1;
+            }
+
+            // Pass 2: QK again plus PV accumulated across tiles in L0C; only
+            // the final tile fixpipes the O tile into the AIVs' oAcc.
+            const uint32_t l0cPvOffset = static_cast<uint32_t>(qRows * kvTile * sizeof(float));
+            const auto oFlag = static_cast<Catlass::Arch::FlagID>(fa950_mx_plan::OFlagId(0U));
+            uint32_t exec2 = 0U;
+            uint32_t tP = tCur;
+            {
+                const uint32_t kvStage = 0U;
+                const uint32_t sStage = 0U;
+                setKvTile(tP);
+                const uint32_t kDataOff = fa950_mx_plan::KDataOffset(l1Plan, kvStage);
+                const uint32_t kScaleOff = fa950_mx_plan::KScaleOffset(l1Plan, kvStage);
+                const uint32_t vDataOff = fa950_mx_plan::VDataOffset(l1Plan, kvStage);
+                const uint32_t vScaleOff = fa950_mx_plan::VScaleOffset(l1Plan, kvStage);
+                const auto sFlag = static_cast<Catlass::Arch::FlagID>(fa950_mx_plan::SFlagId(sStage));
+                if (direct) {
+                    qk.LoadKPipeDirect(gK, gKScale, a.directKTokenStride, a.directKScaleTokenStride, kDataOff,
+                                       kScaleOff, kvStage);
+                    pv.LoadVPipeDirect(gV, gVScale, a.directVTokenStride, a.directVScalePairStride, vDataOff,
+                                       vScaleOff, kvStage);
+                } else {
+                    qk.LoadKPipe(gK, gKScale, kDataOff, kScaleOff, kvStage);
+                    pv.LoadVPipe(gV, gVScale, vDataOff, vScaleOff, kvStage);
+                }
+                qk.ComputeQKPipe(kDataOff, kScaleOff, ubView.s + sStage * ubView.sBytes, sFlag, kvStage);
+            }
+            while (true) {
+                uint32_t tNext = tP + 1U;
+                bool hasNext = false;
+                while (tNext < tileEnd) {
+                    MxSoftmaxTask probe{};
+                    probe.qRowStart = qTileIdx * qRows;
+                    probe.kvColStart = tNext * kvTile;
+                    probe.qLen = qLen;
+                    probe.kvLen = kvLen;
+                    if (MxTileHasVisible(probe, qRows, kvTile, tNext, a.windowLeft, a.windowRight)) {
+                        hasNext = true;
+                        break;
+                    }
+                    ++tNext;
+                }
+                if (hasNext) {
+                    const uint32_t nextExec = exec2 + 1U;
+                    const uint32_t nextKvStage = nextExec % fa950_mx_plan::KV_L1_BUF_NUM;
+                    const uint32_t nextSStage = nextExec % fa950_mx_plan::UB_S_BUF_STAGES;
+                    setKvTile(tNext);
+                    const uint32_t kDataOff = fa950_mx_plan::KDataOffset(l1Plan, nextKvStage);
+                    const uint32_t kScaleOff = fa950_mx_plan::KScaleOffset(l1Plan, nextKvStage);
+                    const uint32_t vDataOff = fa950_mx_plan::VDataOffset(l1Plan, nextKvStage);
+                    const uint32_t vScaleOff = fa950_mx_plan::VScaleOffset(l1Plan, nextKvStage);
+                    const auto sFlag = static_cast<Catlass::Arch::FlagID>(fa950_mx_plan::SFlagId(nextSStage));
+                    if (direct) {
+                        qk.LoadKPipeDirect(gK, gKScale, a.directKTokenStride, a.directKScaleTokenStride, kDataOff,
+                                           kScaleOff, nextKvStage);
+                        pv.LoadVPipeDirect(gV, gVScale, a.directVTokenStride, a.directVScalePairStride, vDataOff,
+                                           vScaleOff, nextKvStage);
+                    } else {
+                        qk.LoadKPipe(gK, gKScale, kDataOff, kScaleOff, nextKvStage);
+                        pv.LoadVPipe(gV, gVScale, vDataOff, vScaleOff, nextKvStage);
+                    }
+                    qk.ComputeQKPipe(kDataOff, kScaleOff, ubView.s + nextSStage * ubView.sBytes, sFlag, nextKvStage);
+                }
+                const uint32_t kvStage = exec2 % fa950_mx_plan::KV_L1_BUF_NUM;
+                const uint32_t pStage = exec2 % fa950_mx_plan::P_L1_BUF_NUM;
+                const uint32_t vDataOff = fa950_mx_plan::VDataOffset(l1Plan, kvStage);
+                const uint32_t vScaleOff = fa950_mx_plan::VScaleOffset(l1Plan, kvStage);
+                const auto pFlag = static_cast<Catlass::Arch::FlagID>(fa950_mx_plan::PFlagId(pStage));
+                pv.ComputePVTwoPass(vDataOff, vScaleOff, pStage, ubView.oAcc, pFlag, oFlag, kvStage, exec2 == 0U,
+                                    !hasNext, l0cPvOffset);
+                if constexpr (kDumpPScale) {
+                    const auto readbackFlag =
+                        static_cast<Catlass::Arch::FlagID>(fa950_mx_plan::kFlagIdDebugReadback);
+                    AicWaitCrossCoreOne<PIPE_MTE1>(readbackFlag);
+                    DataCopyParams readbackParams;
+                    readbackParams.blockCount = 1U;
+                    readbackParams.blockLen = readbackBytes / 32U;
+                    readbackParams.srcStride = 0U;
+                    readbackParams.dstStride = 0U;
+                    DataCopyL1ToUB<uint8_t, 0U>(readbackUb, L1PScaleBytes(resource, l1Plan, pStage), readbackParams);
+                    AicSetCrossCoreOne<PIPE_MTE1>(readbackFlag);
+                }
+                pv.ReleasePBuffer(pFlag);
+                ++exec2;
+                if (!hasNext) {
+                    break;
+                }
+                tP = tNext;
+            }
+        } else if (found) {
             uint32_t exec = 0U;
             // Prologue: load Q/K/V for the first tile and run its QK.
             {
@@ -681,6 +849,7 @@ __aicore__ inline void MxFwdBody(const MxFwdArgs& a)
     AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(EVENT_ID0);
     AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(EVENT_ID1);
     AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(EVENT_ID1);
 #endif
 
 #ifdef __DAV_VEC__
@@ -792,6 +961,56 @@ __aicore__ inline void MxFwdBody(const MxFwdArgs& a)
         // previous task's last tile left them.
         softmax.ResetState(qRowStart, qLen, headFusion, maxQSeqlen);
 
+        const bool twoPass = MxTwoPassBaseEligible(a, qRows, kvTile, dvPad) &&
+                             MxCountVisibleTiles(qRowStart, qLen, kvLen, qRows, kvTile, tileStart, tileEnd,
+                                                 a.windowLeft, a.windowRight, 2U) >= 2U;
+
+        if (twoPass) {
+            // Pass 1: reduce the task-wide row max over every visible tile.
+            uint32_t exec1 = 0U;
+            for (uint32_t t = tileStart; t < tileEnd; ++t) {
+                MxSoftmaxTask softmaxTask{};
+                softmaxTask.qRowStart = qRowStart;
+                softmaxTask.kvColStart = t * kvTile;
+                softmaxTask.qLen = qLen;
+                softmaxTask.kvLen = kvLen;
+                if (!MxTileHasVisible(softmaxTask, qRows, kvTile, t, a.windowLeft, a.windowRight)) {
+                    continue;
+                }
+                const uint32_t sStage = exec1 % fa950_mx_plan::UB_S_BUF_STAGES;
+                softmax.RowMaxPass(softmaxTask, sStage);
+                ++exec1;
+            }
+            // Pass 2: fixed-max softmax + quantize + L1P write, then receive
+            // the fully accumulated O tile from the AIC once.
+            uint32_t exec2 = 0U;
+            for (uint32_t t = tileStart; t < tileEnd; ++t) {
+                MxSoftmaxTask softmaxTask{};
+                softmaxTask.qRowStart = qRowStart;
+                softmaxTask.kvColStart = t * kvTile;
+                softmaxTask.qLen = qLen;
+                softmaxTask.kvLen = kvLen;
+                if (!MxTileHasVisible(softmaxTask, qRows, kvTile, t, a.windowLeft, a.windowRight)) {
+                    continue;
+                }
+                const uint32_t local = t - tileStart;
+                const uint32_t sStage = exec2 % fa950_mx_plan::UB_S_BUF_STAGES;
+                const uint32_t pStage = exec2 % fa950_mx_plan::P_L1_BUF_NUM;
+                softmax.FixedMaxPass(softmaxTask, sStage, pStage);
+                if constexpr (kDumpPScale) {
+                    if (isReadbackSubCore) {
+                        const auto readbackFlag =
+                            static_cast<Catlass::Arch::FlagID>(fa950_mx_plan::kFlagIdDebugReadback);
+                        AivWaitCrossCore<PIPE_MTE3>(readbackFlag);
+                        DataCopy(gDump[(static_cast<uint64_t>(task) * kvTilesPerSplit + local) * readbackBytes],
+                                 readbackUb, readbackBytes);
+                        AivSetCrossCore<PIPE_MTE3>(readbackFlag);
+                    }
+                }
+                ++exec2;
+            }
+            softmax.AcquireTwoPassO();
+        } else {
         uint32_t exec = 0U;
         for (uint32_t t = tileStart; t < tileEnd; ++t) {
             MxSoftmaxTask softmaxTask{};
@@ -818,6 +1037,7 @@ __aicore__ inline void MxFwdBody(const MxFwdArgs& a)
                 }
             }
             ++exec;
+        }
         }
         softmax.DrainPendingO();
 

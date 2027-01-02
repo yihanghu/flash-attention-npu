@@ -753,6 +753,19 @@ static_assert(64U * kProdKvTile * sizeof(float) <= L0C_CAPACITY && 64U * 512U * 
 static_assert(96U * kProdKvTile256 * sizeof(float) <= L0C_CAPACITY && 96U * 128U * sizeof(float) <= L0C_CAPACITY,
               "L0C, D=128 q=96 kv=256");
 
+// Two-pass fixed-max path (design doc 10.11 #3/#4): the PV accumulator lives at
+// l0c offset qRows * kvTile * 4, so QK and PV L0C regions must not overlap.
+static_assert(128U * kProdKvTile * sizeof(float) + 128U * 128U * sizeof(float) <= L0C_CAPACITY,
+              "L0C two-pass non-overlap, D=128 q=128 kv=128");
+static_assert(128U * kProdKvTile * sizeof(float) + 128U * 192U * sizeof(float) <= L0C_CAPACITY,
+              "L0C two-pass non-overlap, D=192 q=128 kv=128");
+static_assert(96U * kProdKvTile * sizeof(float) + 96U * 256U * sizeof(float) <= L0C_CAPACITY,
+              "L0C two-pass non-overlap, D=256 q=96 kv=128");
+static_assert(64U * kProdKvTile * sizeof(float) + 64U * 512U * sizeof(float) <= L0C_CAPACITY,
+              "L0C two-pass non-overlap, D=512 q=64 kv=128");
+static_assert(96U * kProdKvTile256 * sizeof(float) + 96U * 128U * sizeof(float) <= L0C_CAPACITY,
+              "L0C two-pass non-overlap, D=128 q=96 kv=256");
+
 // P-scale halves must stay inside one P stage for kvGroups = 4 and 8.
 static_assert(PScaleHalvesFit(128U, kProdKvTile, P_L1_BUF_NUM), "P-scale halves, q=128 kv=128");
 static_assert(PScaleHalvesFit(96U, kProdKvTile, P_L1_BUF_NUM), "P-scale halves, q=96 kv=128");

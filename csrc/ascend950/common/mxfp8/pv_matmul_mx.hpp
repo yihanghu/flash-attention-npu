@@ -231,6 +231,61 @@ class BlockPvMatmulMx {
         AscendC::SetFlag<AscendC::HardEvent::FIX_M>(EVENT_ID0);
     }
 
+    // Two-pass PV: every visible tile accumulates into the same L0C region
+    // (at l0cOffset, disjoint from the QK S accumulator at offset 0), so no
+    // per-tile fixpipe and no UB O staging is needed. The caller still owns
+    // the L1P P slot and must call ReleasePBuffer(pFlag) after any debug
+    // readback. The L0C region's FIX <-> M ordering uses EVENT_ID1, leaving
+    // EVENT_ID0 to QK.
+    __aicore__ inline void ComputePVTwoPass(uint32_t vDataOffset, uint32_t vScaleOffset, uint32_t pStage,
+                                            uint32_t oAccUbOffset, Catlass::Arch::FlagID pFlag,
+                                            Catlass::Arch::FlagID oFlag, uint32_t vStage, bool isFirst,
+                                            bool isLast, uint32_t l0cOffset)
+    {
+        AicWaitCrossCore<PIPE_MTE1>(pFlag);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(static_cast<int32_t>(2U + vStage));
+
+        AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(EVENT_ID0);
+        auto l0A = RtL0A(resource_.l0ABuf.template GetBufferByByte<ElementDataMx>(0U),
+                         tla::MakeLayout<ElementData, TagZn>(qRows_, kvTile_));
+        CopyL1ToL0A{}(l0A, L1PDataTensor(resource_, l1Plan_, qRows_, kvTile_, pStage),
+                      L1PScaleTensor(resource_, l1Plan_, qRows_, kvTile_, pStage));
+        AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(EVENT_ID0);
+
+        AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(EVENT_ID1);
+        auto l0B = RtL0B(resource_.l0BBuf.template GetBufferByByte<ElementDataMx>(0U),
+                         tla::MakeLayout<ElementData, TagNz>(kvTile_, dvPad_));
+        CopyL1ToL0BFromZn{}(l0B,
+                            RtL1(resource_.l1Buf.template GetBufferByByte<ElementData>(vDataOffset),
+                                 tla::MakeLayout<ElementData, TagZn>(kvTile_, dvPad_)),
+                            RtL1(resource_.l1Buf.template GetBufferByByte<ElementScale>(vScaleOffset),
+                                 FaMx::MakeL1ScaleLayoutB(kvGroups_, dvPad_)));
+        AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(EVENT_ID1);
+        AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(static_cast<int32_t>(2U + vStage));
+
+        AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(EVENT_ID1);
+        if (isFirst) {
+            AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(EVENT_ID1);
+        }
+        auto l0C = RtL0C(resource_.l0CBuf.template GetBufferByByte<ElementAcc>(l0cOffset),
+                         tla::MakeLayoutL0C(qRows_, dvPad_));
+        Mmad{}(l0C, l0A, l0B, qRows_, dvPad_, kvTile_, isFirst);
+        AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(EVENT_ID0);
+        AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(EVENT_ID1);
+
+        if (isLast) {
+            AscendC::SetFlag<AscendC::HardEvent::M_FIX>(EVENT_ID1);
+            AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(EVENT_ID1);
+            AicWaitCrossCore<PIPE_FIX>(oFlag);
+            CopyL0CToUbSplitM{}(RtUb(resource_.ubBuf.template GetBufferByByte<ElementAcc>(oAccUbOffset),
+                                     tla::MakeLayout<ElementAcc, TagRow>(qRows_, dvPad_)),
+                                l0C);
+            AicSetCrossCore<PIPE_FIX>(oFlag);
+            AscendC::SetFlag<AscendC::HardEvent::FIX_M>(EVENT_ID1);
+        }
+    }
+
   private:
     Catlass::Arch::Resource<ArchTag>& resource_;
     fa950_mx_plan::L1Plan l1Plan_;

@@ -53,10 +53,14 @@ import torch_npu  # noqa: E402,F401  (registers the npu device / loads the exten
 
 from tests.catlass_dsl.mxfp8_reference import (  # noqa: E402
     GATE_MASK_VALUE,
+    GATE_ROW_MAX_INIT,
     check_quantized_lse,
+    decode_scale,
     error_metrics,
     gate_reference,
     l1_scale_offset_a,
+    pack_l1_scale_a,
+    quantize_group32,
 )
 from tests.catlass_dsl.mx_verify_probe import describe_scale_mismatches  # noqa: E402
 from tests.catlass_dsl.test_utils import check  # noqa: E402
@@ -281,23 +285,174 @@ def gate_operands(case, *, q_rows, kv_tiles, kv_tile, dqk_pad, dv_pad, q_offset=
     )
 
 
-def keep_mask(*, q_rows, kv_tiles, kv_tile, sq, skv, causal, q_offset=0):
+kMX_ENABLE_TWO_PASS = False  # mirror kMxEnableTwoPass in mx_fwd_kernel.hpp
+
+
+def normalize_window(causal, window_left, window_right, max_q, max_k):
+    """Mirror ``fa_window::NormalizeAttentionWindow`` (attention_window.h)."""
+    left, right = window_left, window_right
+    if left < 0 or (max_k > 0 and left >= max_k - 1):
+        left = -1
+    if right < 0 or (max_q > 0 and right >= max_q - 1):
+        right = -1
+    if causal:
+        right = 0
+    return left, right
+
+
+def keep_mask(*, q_rows, kv_tiles, kv_tile, sq, skv, causal, q_offset=0, window_left=-1, window_right=-1):
     """The production keep range, restated independently of the kernel.
 
-    Bottom-right alignment: keep iff ``row < qLen`` and ``key < kvLen`` and, for
-    causal, ``key <= row + kvLen - qLen`` (``fa_window::NormalizeAttentionWindow``
-    turns ``causal`` into ``right = 0`` with an unlimited left side).
+    Bottom-right alignment: keep iff ``row < qLen`` and ``key < kvLen`` and the
+    normalized window bounds (``fa_window::NormalizeAttentionWindow`` turns
+    ``causal`` into ``right = 0`` with an unlimited left side).
     ``q_offset`` is the global position of the task's first Q row.
     """
+    left, right = normalize_window(causal, window_left, window_right, sq, skv)
     rows = torch.arange(q_rows)[:, None] + q_offset
     mask = torch.full((kv_tiles, q_rows, kv_tile), GATE_MASK_VALUE, dtype=torch.float32)
+    center = skv - sq
     for tile in range(kv_tiles):
         cols = torch.arange(kv_tile)[None, :] + tile * kv_tile
         keep = (rows < sq) & (cols < skv)
-        if causal:
-            keep &= cols <= rows + (skv - sq)
+        if left >= 0:
+            keep &= cols >= rows + center - left
+        if right >= 0:
+            keep &= cols <= rows + center + right
         mask[tile] = torch.where(keep, 0.0, GATE_MASK_VALUE)
     return mask
+
+
+def tile_visible(*, q_rows, kv_tile, sq, skv, tile, q_offset, window_left, window_right):
+    """Restate ``MxTileHasVisible`` (mx_fwd_kernel.hpp)."""
+    if q_offset >= sq or skv == 0:
+        return False
+    r_last = min(q_offset + q_rows, sq) - 1
+    center_first = q_offset + skv - sq
+    center_last = r_last + skv - sq
+    lo_min, hi_max = 0, skv - 1
+    if window_left >= 0:
+        lo_min = max(0, center_first - window_left)
+    if window_right >= 0:
+        hi_max = min(skv - 1, center_last + window_right)
+    if lo_min > hi_max:
+        return False
+    tile_first, tile_last = tile * kv_tile, (tile + 1) * kv_tile - 1
+    return tile_first <= hi_max and tile_last >= lo_min
+
+
+def two_pass_task(*, q_rows, kv_tile, dqk, dv, sq, skv, softcap, task, kv_tiles, window_left, window_right):
+    """Restate ``MxTwoPassBaseEligible`` + visible-tile count >= 2.
+
+    Production has ``kMxEnableTwoPass = false`` after the Round 8 benchmark
+    showed 1.26x-1.55x prefill regression, so every task takes the online path.
+    """
+    if not kMX_ENABLE_TWO_PASS:
+        return False
+    dqk_pad = round_up(dqk, 64)
+    dv_pad = round_up(dv, 16)
+    if softcap > 0.0 or sq <= 64:
+        return False
+    if q_rows * kv_tile * 4 + q_rows * dv_pad * 4 > L0C_CAPACITY:
+        return False
+    # normalize_window expects (max_q, max_k); probe window args are already
+    # normalized in main before use.
+    count = 0
+    for tile in range(kv_tiles):
+        if tile_visible(q_rows=q_rows, kv_tile=kv_tile, sq=sq, skv=skv, tile=tile,
+                        q_offset=task * q_rows, window_left=window_left,
+                        window_right=window_right):
+            count += 1
+            if count >= 2:
+                return True
+    return False
+
+
+def gate_reference_fixed(
+    q,
+    q_scale,
+    k,
+    k_scale,
+    v,
+    v_scale,
+    mask,
+    *,
+    softmax_scale,
+    sq,
+    skv,
+    dqk,
+    dv,
+    q_rows=128,
+    kv_tile=256,
+    zero_denominator_lse=torch.inf,
+):
+    """Fixed-max (two-pass) CPU golden, matching the task-wide row max path.
+
+    The task-wide max is reduced first over every tile (starting from the
+    production ``GATE_ROW_MAX_INIT`` sentinel); every tile then computes
+    ``p = exp(score - fixed_max)`` with no online rescale and quantizes its own
+    per-32 P scale. Shared operand decoding / zZ packing come from
+    ``mxfp8_reference``; the algorithm here mirrors the two-pass kernel.
+    """
+    assert q.shape[0] == q_rows
+    dqk_pad = q.shape[1]
+    kv_rows = k.shape[0]
+    dv_pad = v.shape[1]
+    assert kv_rows % kv_tile == 0
+    assert dqk_pad % 64 == 0
+    kv_tiles = kv_rows // kv_tile
+    kv_groups = kv_tile // 32
+
+    def decode_rows(data, scale):
+        values = data.view(torch.float8_e4m3fn).float()
+        factors = decode_scale(scale).repeat_interleave(32, -1)[:, : data.shape[1]]
+        return values * factors
+
+    qv = decode_rows(q, q_scale)
+    kv_all = decode_rows(k, k_scale)
+    row_pair = torch.arange(kv_rows) // 64
+    row_sub = (torch.arange(kv_rows) // 32) % 2
+    vv_all = v.view(torch.float8_e4m3fn).float() * decode_scale(v_scale)[row_pair, :, row_sub]
+
+    tile_scores = []
+    fixed_max = torch.full((q_rows,), GATE_ROW_MAX_INIT, dtype=torch.float32)
+    for tile in range(kv_tiles):
+        lo, hi = tile * kv_tile, (tile + 1) * kv_tile
+        scores = (qv @ kv_all[lo:hi].T) * softmax_scale
+        scores = scores + mask[tile]
+        tile_scores.append(scores)
+        fixed_max = torch.maximum(fixed_max, scores.amax(-1))
+
+    denominator = torch.zeros(q_rows, dtype=torch.float32)
+    accum = torch.zeros((q_rows, dv_pad), dtype=torch.float32)
+    dense_scales, packed_scales, amaxes, probabilities_all = [], [], [], []
+    for tile in range(kv_tiles):
+        lo, hi = tile * kv_tile, (tile + 1) * kv_tile
+        probabilities = torch.exp(tile_scores[tile] - fixed_max[:, None])
+        denominator = denominator + probabilities.sum(-1)
+        encoded, p_scale = quantize_group32(probabilities, flush_denormal_amax=True)
+        decoded = encoded.float() * decode_scale(p_scale).repeat_interleave(32, -1)
+        accum = accum + decoded @ vv_all[lo:hi]
+        dense_scales.append(p_scale)
+        packed_scales.append(pack_l1_scale_a(p_scale))
+        amaxes.append(probabilities.abs().reshape(q_rows, kv_groups, 32).amax(-1))
+        probabilities_all.append(probabilities)
+
+    safe_denominator = torch.clamp(denominator, min=1.0)
+    out = accum / safe_denominator[:, None]
+    lse = torch.where(
+        denominator > 0, fixed_max + torch.log(safe_denominator), zero_denominator_lse
+    )
+    return dict(
+        out=out,
+        lse=lse,
+        denominator=denominator,
+        running_max=fixed_max,
+        p_scale_dense=torch.stack(dense_scales),
+        p_scale_l1=torch.stack(packed_scales),
+        p_amax=torch.stack(amaxes),
+        p_prob=torch.stack(probabilities_all),
+    )
 
 
 def main():
@@ -308,6 +463,8 @@ def main():
     parser.add_argument("--skv", type=int, default=256)
     parser.add_argument("--softcap", type=float, default=0.0)
     parser.add_argument("--causal", action="store_true")
+    parser.add_argument("--window-left", type=int, default=-1, help="sliding window left (-1 unlimited)")
+    parser.add_argument("--window-right", type=int, default=-1, help="sliding window right (-1 unlimited)")
     parser.add_argument(
         "--scale", type=float, default=None, help="softmax scale (default dim ** -0.5)"
     )
@@ -383,8 +540,8 @@ def main():
         seqused_k,
         scale,
         args.causal,
-        -1,
-        -1,
+        args.window_left,
+        args.window_right,
         args.softcap,
         1,
         True,
@@ -416,8 +573,11 @@ def main():
         f"readback_bytes={readback_bytes} readback_numel={readback.numel()}"
     )
 
+    win_left, win_right = normalize_window(args.causal, args.window_left, args.window_right, sq, skv)
     task_goldens = []
     task_masks = []
+    task_modes = []
+    task_visible = []
     for task in range(tasks):
         q_offset = task * q_rows
         operands = gate_operands(
@@ -437,9 +597,42 @@ def main():
             skv=skv,
             causal=args.causal,
             q_offset=q_offset,
+            window_left=args.window_left,
+            window_right=args.window_right,
         )
-        task_goldens.append(
-            gate_reference(
+        two_pass = two_pass_task(
+            q_rows=q_rows,
+            kv_tile=kv_tile,
+            dqk=dqk,
+            dv=dv,
+            sq=sq,
+            skv=skv,
+            softcap=args.softcap,
+            task=task,
+            kv_tiles=kv_tiles,
+            window_left=win_left,
+            window_right=win_right,
+        )
+        if two_pass:
+            golden = gate_reference_fixed(
+                operands["q"],
+                operands["q_scale"],
+                operands["k"],
+                operands["k_scale"],
+                operands["v"],
+                operands["v_scale"],
+                mask,
+                softmax_scale=scale,
+                sq=min(q_rows, sq - q_offset),
+                skv=skv,
+                dqk=dqk,
+                dv=dv,
+                q_rows=q_rows,
+                kv_tile=kv_tile,
+                zero_denominator_lse=torch.inf,
+            )
+        else:
+            golden = gate_reference(
                 operands["q"],
                 operands["q_scale"],
                 operands["k"],
@@ -459,10 +652,17 @@ def main():
                 # (design doc 10.7); the golden's default sentinel is the DSL Flex -inf.
                 zero_denominator_lse=torch.inf,
             )
-        )
+        task_goldens.append(golden)
+        task_modes.append("two_pass" if two_pass else "online")
+        task_visible.append([
+            tile_visible(q_rows=q_rows, kv_tile=kv_tile, sq=sq, skv=skv, tile=tile,
+                         q_offset=q_offset, window_left=win_left, window_right=win_right)
+            for tile in range(kv_tiles)
+        ])
         expected_tiles = task_goldens[-1]["p_scale_l1"]
         assert tuple(expected_tiles.shape) == (kv_tiles, readback_bytes), expected_tiles.shape
         task_masks.append(mask)
+    print(f"[dump] path per task: {task_modes}")
 
     failures = []
 
@@ -475,6 +675,8 @@ def main():
         mask = task_masks[task]
         expected_tiles = golden["p_scale_l1"]
         for tile in range(kv_tiles):
+            if not task_visible[task][tile]:
+                continue
             count, lines = describe_scale_mismatches(
                 actual[task, tile],
                 expected_tiles[tile],
@@ -578,7 +780,7 @@ def main():
     print(
         f"MX_PSCALE_DUMP status={status} dqk={dqk} dv={dv} sq={sq} skv={skv} "
         f"causal={int(args.causal)} softcap={args.softcap} seed={args.seed} scale={scale!r} "
-        f"q_rows={q_rows} kv_tile={kv_tile} kv_tiles={kv_tiles} tasks={tasks} "
+        f"paths={','.join(task_modes)} q_rows={q_rows} kv_tile={kv_tile} kv_tiles={kv_tiles} tasks={tasks} "
         f"readback_bytes={readback_bytes} mismatch={scale_mismatch} "
         f"masked_groups={masked_checked} masked_bad={masked_bad} "
         f"out_max={metrics['max_abs']:.3e} lse_max={lse_metrics['max_abs']:.3e}"

@@ -168,7 +168,10 @@ inline bool L0Fits(uint32_t qTile, uint32_t kvTile, uint32_t dqkPad, uint32_t dv
     return ZnBytes(kvTile, dqkPad) <= L0A_CAPACITY && NzBytes(dqkPad, qTile) <= L0B_CAPACITY &&
            ZnBytes(qTile, kvTile) <= L0A_CAPACITY && NzBytes(kvTile, dvPad) <= L0B_CAPACITY &&
            static_cast<uint64_t>(qTile) * kvTile * sizeof(float) <= L0C_CAPACITY &&
-           static_cast<uint64_t>(qTile) * dvPad * sizeof(float) <= L0C_CAPACITY;
+           static_cast<uint64_t>(qTile) * dvPad * sizeof(float) <= L0C_CAPACITY &&
+           static_cast<uint64_t>(qTile) * kvTile * sizeof(float) +
+                   static_cast<uint64_t>(qTile) * dvPad * sizeof(float) <=
+               L0C_CAPACITY;
 }
 
 inline bool GeometryFits(uint32_t qTile, uint32_t kvTile, uint32_t dqkPad, uint32_t dvPad)
