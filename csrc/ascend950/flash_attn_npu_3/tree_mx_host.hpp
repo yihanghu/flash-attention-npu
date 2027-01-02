@@ -235,7 +235,8 @@ tree_mx_fwd_host(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, 
                 "seqused_k must contain one KV length per batch");
 
     // ── 2b. scales + empty query (design doc 10.6 / 10.8) ──────────────────
-    const Geometry geo = PickGeometry(dqk, dv);
+    // Tree-MX still uses the legacy staged UB plan and row-major QK blocks.
+    const Geometry geo = PickLegacyGeometry(dqk, dv);
     const uint32_t dqkPad = geo.dqkPad;
     const uint32_t dvPad = geo.dvPad;
     const uint32_t qTile = geo.qTile;

@@ -48,6 +48,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <optional>
 #include <string>
@@ -96,6 +98,7 @@ namespace mx_host {
 constexpr uint32_t kChunkRows = fa950_mx_plan::kProdChunkRows;
 constexpr uint32_t kRedTmpBytes = fa950_mx_plan::kProdRedTmpBytes;
 constexpr uint32_t kKvTile = fa950_mx_plan::kProdKvTile;
+constexpr uint32_t kKvTile256 = fa950_mx_plan::kProdKvTile256;
 constexpr uint32_t kE8M0One = 127U;
 
 inline uint32_t RoundUpTo(uint64_t value, uint32_t align)
@@ -149,8 +152,9 @@ inline at::Tensor ExclusivePrefix(const at::Tensor& lens)
     return out;
 }
 
-// The staged UB / L1 / L0 budget of one geometry, all constexpr arithmetic
-// from mx_l1_plan.hpp so the host and the device agree bit for bit.
+// The transposed production UB / L1 / L0 budget of one geometry, all
+// constexpr arithmetic from mx_l1_plan.hpp so the host and the device agree
+// bit for bit. QK is transposed (A = K zN, B = Q nZ); PV keeps A = P, B = V.
 struct Geometry {
     uint32_t dqkPad{0};
     uint32_t dvPad{0};
@@ -161,7 +165,7 @@ struct Geometry {
 inline bool L0Fits(uint32_t qTile, uint32_t kvTile, uint32_t dqkPad, uint32_t dvPad)
 {
     using namespace fa950_mx_plan;
-    return ZnBytes(qTile, dqkPad) <= L0A_CAPACITY && NzBytes(dqkPad, kvTile) <= L0B_CAPACITY &&
+    return ZnBytes(kvTile, dqkPad) <= L0A_CAPACITY && NzBytes(dqkPad, qTile) <= L0B_CAPACITY &&
            ZnBytes(qTile, kvTile) <= L0A_CAPACITY && NzBytes(kvTile, dvPad) <= L0B_CAPACITY &&
            static_cast<uint64_t>(qTile) * kvTile * sizeof(float) <= L0C_CAPACITY &&
            static_cast<uint64_t>(qTile) * dvPad * sizeof(float) <= L0C_CAPACITY;
@@ -170,10 +174,31 @@ inline bool L0Fits(uint32_t qTile, uint32_t kvTile, uint32_t dqkPad, uint32_t dv
 inline bool GeometryFits(uint32_t qTile, uint32_t kvTile, uint32_t dqkPad, uint32_t dvPad)
 {
     using namespace fa950_mx_plan;
+    const auto ub = MakeUbPlanTransposed(qTile / 2U, kvTile, dvPad, kProdTransposedRedTmpBytes, UB_S_BUF_STAGES,
+                                         UB_OTMP_BUF_STAGES, 0U);
+    const auto l1 = MakeL1Plan(qTile, kvTile, dqkPad, dvPad, KV_L1_BUF_NUM, P_L1_BUF_NUM);
+    return UbFits(ub) && L1Fits(l1) && L0Fits(qTile, kvTile, dqkPad, dvPad) &&
+           PScaleHalvesFit(qTile, kvTile, P_L1_BUF_NUM);
+}
+
+// Legacy staged geometry is kept for the tree-MX path, which still builds the
+// row-major UbPlanStaged / non-transposed QK pipeline (design doc 10.11).
+inline bool LegacyL0Fits(uint32_t qTile, uint32_t kvTile, uint32_t dqkPad, uint32_t dvPad)
+{
+    using namespace fa950_mx_plan;
+    return ZnBytes(qTile, dqkPad) <= L0A_CAPACITY && NzBytes(dqkPad, kvTile) <= L0B_CAPACITY &&
+           ZnBytes(qTile, kvTile) <= L0A_CAPACITY && NzBytes(kvTile, dvPad) <= L0B_CAPACITY &&
+           static_cast<uint64_t>(qTile) * kvTile * sizeof(float) <= L0C_CAPACITY &&
+           static_cast<uint64_t>(qTile) * dvPad * sizeof(float) <= L0C_CAPACITY;
+}
+
+inline bool LegacyGeometryFits(uint32_t qTile, uint32_t kvTile, uint32_t dqkPad, uint32_t dvPad)
+{
+    using namespace fa950_mx_plan;
     const auto ub =
         MakeUbPlanStaged(qTile / 2U, kvTile, dvPad, kChunkRows, kRedTmpBytes, UB_S_BUF_STAGES, UB_OTMP_BUF_STAGES, 0U);
     const auto l1 = MakeL1Plan(qTile, kvTile, dqkPad, dvPad, KV_L1_BUF_NUM, P_L1_BUF_NUM);
-    return UbFits(ub) && L1Fits(l1) && L0Fits(qTile, kvTile, dqkPad, dvPad) &&
+    return UbFits(ub) && L1Fits(l1) && LegacyL0Fits(qTile, kvTile, dqkPad, dvPad) &&
            PScaleHalvesFit(qTile, kvTile, P_L1_BUF_NUM);
 }
 
@@ -190,14 +215,29 @@ inline Geometry PadGeometry(int64_t dqk, int64_t dv)
 inline Geometry PickGeometry(int64_t dqk, int64_t dv)
 {
     Geometry g = PadGeometry(dqk, dv);
+    for (uint32_t cand : {fa950_mx_plan::kProdQRowsD128, fa950_mx_plan::kProdQRowsD256, fa950_mx_plan::kProdQRows,
+                          fa950_mx_plan::kProdQRowsD512}) {
+        if (GeometryFits(cand, g.kvTile, g.dqkPad, g.dvPad)) {
+            g.qTile = cand;
+            return g;
+        }
+    }
+    TORCH_CHECK(false, "native MXFP8 geometry does not fit the Ascend950 L1 / UB / L0 budget: dqk=", dqk, " dv=", dv,
+                " dqkPad=", g.dqkPad, " dvPad=", g.dvPad, " kvTile=", g.kvTile);
+    return g;
+}
+
+inline Geometry PickLegacyGeometry(int64_t dqk, int64_t dv)
+{
+    Geometry g = PadGeometry(dqk, dv);
     g.qTile = fa950_mx_plan::kProdQRows;
-    if (GeometryFits(fa950_mx_plan::kProdQRowsD128, g.kvTile, g.dqkPad, g.dvPad)) {
+    if (LegacyGeometryFits(fa950_mx_plan::kProdQRowsD128, g.kvTile, g.dqkPad, g.dvPad)) {
         g.qTile = fa950_mx_plan::kProdQRowsD128;
-    } else if (!GeometryFits(fa950_mx_plan::kProdQRows, g.kvTile, g.dqkPad, g.dvPad)) {
+    } else if (!LegacyGeometryFits(fa950_mx_plan::kProdQRows, g.kvTile, g.dqkPad, g.dvPad)) {
         g.qTile = fa950_mx_plan::kProdQRowsD512;
     }
-    TORCH_CHECK(GeometryFits(g.qTile, g.kvTile, g.dqkPad, g.dvPad),
-                "native MXFP8 geometry does not fit the Ascend950 L1 / UB / L0 budget: dqk=", dqk, " dv=", dv,
+    TORCH_CHECK(LegacyGeometryFits(g.qTile, g.kvTile, g.dqkPad, g.dvPad),
+                "legacy native MXFP8 geometry does not fit the Ascend950 L1 / UB / L0 budget: dqk=", dqk, " dv=", dv,
                 " dqkPad=", g.dqkPad, " dvPad=", g.dvPad, " qTile=", g.qTile);
     return g;
 }
@@ -388,7 +428,7 @@ mx_fwd_host_impl(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, 
     const Geometry geo = PadGeometry(dqk, dv);
     const uint32_t dqkPad = geo.dqkPad;
     const uint32_t dvPad = geo.dvPad;
-    const uint32_t kvTile = geo.kvTile;
+    uint32_t kvTile = geo.kvTile;
     const uint32_t kGroups = dqkPad / fa950_mx_plan::GROUP_SIZE;
 
     auto requireMxScale = [&](const at::Tensor& s, const char* name) {
@@ -500,6 +540,26 @@ mx_fwd_host_impl(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, 
                            captureStatus != ACL_MODEL_RI_CAPTURE_STATUS_NONE;
     const uint32_t aicCores = platform_ascendc::PlatformAscendCManager::GetInstance()->GetCoreNumAic();
     const int64_t declaredQ = seqlenQ;
+    // P1-2 kvTile=256 selection. Benchmark comparison of the candidate
+    // geometries (D128 q96, D192 q96, D256 q64) against kvTile=128 showed a
+    // regression on every shape, so production keeps kvTile=128 (design doc
+    // 10.11 P1-2: only enable per shape when GeometryFits passes AND benchmark
+    // shows a gain). FLASH_ATTN_MX_TEST_KV_TILE=256 is a verification-only hook
+    // that forces the fitting kvTile=256 geometry so the device kvGroups=8
+    // path, golden and P-scale zZ DFX stay testable without changing defaults.
+    if (!paged && !isTnd && declaredQ > 64 &&
+        ((dqk == 128 && dv == 128) || (dqk == 192 && dv == 192) || (dqk == 256 && dv == 256))) {
+        const char* testKvTile = std::getenv("FLASH_ATTN_MX_TEST_KV_TILE");
+        if (testKvTile != nullptr && std::strcmp(testKvTile, "256") == 0) {
+            for (uint32_t cand : {fa950_mx_plan::kProdQRowsD128, fa950_mx_plan::kProdQRowsD256,
+                                  fa950_mx_plan::kProdQRows, fa950_mx_plan::kProdQRowsD512}) {
+                if (GeometryFits(cand, kKvTile256, dqkPad, dvPad)) {
+                    kvTile = kKvTile256;
+                    break;
+                }
+            }
+        }
+    }
     const int64_t capKv = paged ? static_cast<int64_t>(pageTable.size(1)) * pageBlock
                                 : (isTnd ? k.size(0) : (isBnsd ? k.size(2) : k.size(1)));
     const int64_t declaredK = max_seqlen_k_.value_or(capKv);
@@ -614,7 +674,7 @@ mx_fwd_host_impl(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, 
         } else if (maxQ <= 64) {
             qTileOut = firstFit({64U, 32U});
         } else {
-            qTileOut = firstFit({128U, 64U, 32U});
+            qTileOut = firstFit({128U, 96U, 64U, 32U});
         }
     };
 
